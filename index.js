@@ -30,9 +30,15 @@ import {
   mirrorDiaryFile, mirrorDiaryFiles,
 } from './lib/memory.js';
 import {
-  openArchive, appendMessage, compactArchive, searchArchive,
+  openArchive, appendMessage, compactArchive, searchArchive, searchArchiveAny,
   recallTextOf, isRecallCue, detectDayOffset, searchByDay, invalidateSearchCache,
 } from './lib/archive.js';
+import {
+  isDate as diaryIsDate, dayRange as diaryDayRange,
+  formatHm as diaryFormatHm, formatDay as diaryFormatDay,
+  selectTranscript as diarySelectTranscript, buildDiaryPrompt as diaryBuildPrompt,
+  nextBackfillAction as diaryNextBackfillAction, makeBackfillMarker as diaryMakeBackfillMarker,
+} from './lib/diary.js';
 import { buildGraphHTML } from './lib/graph.js';
 
 export default {
@@ -94,6 +100,34 @@ export default {
     archiveDays: {
       type: 'int', default: 90, min: 7, max: 365, group: '鲸鱼记忆', label: '原文保留天数',
       hint: '超过 N 天的消息正文清空、只留关键词（关键词仍参与检索）。',
+    },
+    diaryAuto: {
+      type: 'bool', default: true, group: '鲸鱼记忆', label: '每天自动写日记',
+      hint: '到点让后台模型按当天私聊原话写一篇（用同一套人设），写进库并落 md。',
+    },
+    diaryTime: {
+      type: 'str', default: '23:55', group: '鲸鱼记忆', label: '自动日记时间',
+      hint: 'HH:mm，按下面的时区。到点后开始写（生成最长 6 分钟，跨零点也会写完）；当天错过不补，补历史用下面的起点。',
+    },
+    diaryTz: {
+      type: 'str', default: 'Asia/Shanghai', group: '鲸鱼记忆', label: '自动日记时区',
+      hint: 'IANA 时区名，默认 Asia/Shanghai。切天（当天 00:00–24:00）和「现在几点」都用它，改这里会一起改。',
+    },
+    diaryProvider: {
+      type: 'str', default: '', group: '鲸鱼记忆', label: '自动日记模型提供商',
+      hint: '留空 = 沿用 DSH 默认模型；填比如 deepseek-account。要和下面的模型名成对填。',
+    },
+    diaryModel: {
+      type: 'str', default: '', group: '鲸鱼记忆', label: '自动日记模型名',
+      hint: '留空 = 沿用 DSH 默认；填比如 deepseek-flash（便宜档）。提供商和模型必须成对。',
+    },
+    diaryBackfillFrom: {
+      type: 'str', default: '', group: '鲸鱼记忆', label: '补写日记起点',
+      hint: '填 YYYY-MM-DD：启动后从这天补到昨天，每天一篇，最多 60 天。失败的日子会记 pending，下次启动只补那几天；留空不补。',
+    },
+    diaryBackfillForce: {
+      type: 'bool', default: true, group: '鲸鱼记忆', label: '补写时覆盖已有日记',
+      hint: '开：范围内全部重写；关：只补缺失的日期。',
     },
   },
 
@@ -184,6 +218,185 @@ export default {
       });
     } catch { /* 老内核没有 onDispose 也不影响主体 */ }
 
+    // ── 每天自动写日记（2026-11-18；11-19 加全量+关键词筛选；11-22 抽出 pure 层并修时区/并发/补写记账）──
+    // 数据源：archive.db 里当天私聊的全部消息（不是只看最近 N 条）。
+    // 切天与「现在几点」都用 diaryTz：旧版把日界写死 +08:00，改时区只改了显示、没改切天。
+    const diaryGen = (() => {
+      const tzOf = () => String(cfgOf().diaryTz || 'Asia/Shanghai').trim() || 'Asia/Shanghai';
+      const inflight = new Map(); // date -> Promise：定时器 60 秒一跳，生成最长 6 分钟，必须自己去重
+
+      const adminQq = () => Number(bot.core?.adminQq || 0);
+
+      function collect(date) {
+        if (!db) return [];
+        const admin = adminQq();
+        if (!admin) return [];
+        const [a, b] = diaryDayRange(date, tzOf());
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return [];
+        const rows = db.prepare('SELECT t, self, sender, text FROM msg WHERE key = ? AND t >= ? AND t < ? ORDER BY t')
+          .all(`private:${admin}`, a, b);
+        return rows.map((r) => ({
+          t: Number(r.t) || 0,
+          self: !!r.self,
+          sender: String(r.sender || ''),
+          text: String(r.text || ''),
+        }));
+      }
+
+      async function generateOnce(date, { force = false } = {}) {
+        if (!diaryIsDate(date)) return { ok: false, error: '日期需为 YYYY-MM-DD' };
+        if (!on()) return { ok: false, error: '记忆总开关关闭' };
+        if (!force && state.diary[date]) return { ok: false, skipped: true, error: '已有日记' };
+        if (typeof bot.dsh?.runIsolatedTask !== 'function') return { ok: false, error: 'runIsolatedTask 不可用' };
+
+        const msgs = collect(date);
+        if (msgs.length < 8) return { ok: false, error: `当天只有 ${msgs.length} 条互动` };
+        const sel = diarySelectTranscript(msgs, { maxChars: 8000, timeZone: tzOf() });
+        if (!sel.text) return { ok: false, error: '当天没有可读正文' };
+
+        const prompt = diaryBuildPrompt(date, sel.text);
+        const provider = String(cfgOf().diaryProvider || '').trim();
+        const model = String(cfgOf().diaryModel || '').trim();
+        const useSelection = Boolean(provider && model);
+        const opts = { name: '鲸鱼日记', prompt, timeoutMs: 6 * 60 * 1000, ...(useSelection ? { modelSelection: { provider, model } } : {}) };
+        let res;
+        try {
+          res = await bot.dsh.runIsolatedTask(opts);
+        } catch (e) {
+          if (!useSelection) throw e;
+          log.warn(`[鲸鱼记忆] 指定模型 ${provider}/${model} 失败，改走默认：${e?.message ?? e}`);
+          res = await bot.dsh.runIsolatedTask({ name: '鲸鱼日记', prompt, timeoutMs: 6 * 60 * 1000 });
+        }
+        let text = String(res?.text || '').trim().replace(/^```[\s\S]*?\n/, '').replace(/```$/, '').trim();
+        if (text.length < 40) return { ok: false, error: `生成太短（${text.length} 字）` };
+        // 走 saveDiary，和手动写日记同一条路径（校验日期、写入 key，md frontmatter 才不会缺）
+        const saved = saveDiary(state, { date, text: text.slice(0, 4000), key: `private:${adminQq()}` }, Date.now());
+        if (!saved.ok) return saved;
+        persist();
+        const md = mirrorDiaryOf(date);
+        log.info(`[鲸鱼记忆] 日记已写 ${date}（${text.length} 字，取样 ${sel.picked}/${msgs.length} 条）${md?.ok ? ` → ${md.file}` : ''}`);
+        return { ok: true, date, chars: text.length, msgs: msgs.length, picked: sel.picked };
+      }
+
+      /** 同一天只跑一个生成：定时器、补写、手动同时来，也只烧一次模型 */
+      function generate(date, opts = {}) {
+        const key = String(date);
+        if (inflight.has(key)) return inflight.get(key);
+        const p = generateOnce(key, opts).finally(() => inflight.delete(key));
+        inflight.set(key, p);
+        return p;
+      }
+
+      return {
+        generate,
+        collect,
+        tzOf,
+        hhmm: () => diaryFormatHm(Date.now(), tzOf()),
+        day: () => diaryFormatDay(Date.now(), tzOf()),
+      };
+    })();
+
+    // 每天到点写当天：只在 [diaryTime, 当天 23:59] 内尝试；错过不补（补历史走 diaryBackfillFrom）
+    const diaryAutoTimer = (() => {
+      let warnedInvalid = false;
+      const timer = setInterval(() => {
+        try {
+          if (!on() || cfgOf().diaryAuto === false) return;
+          const time = String(cfgOf().diaryTime || '23:55').trim();
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+            if (!warnedInvalid) {
+              warnedInvalid = true;
+              log.warn(`[鲸鱼记忆] diaryTime 格式不对：${time}（要 HH:mm），自动日记停用；改对后下一分钟恢复`);
+            }
+            return;
+          }
+          warnedInvalid = false;
+          const now = diaryGen.hhmm();
+          if (now < time) return;
+          const date = diaryGen.day();
+          if (state.diary[date]) return;
+          void diaryGen.generate(date).catch((e) => log.error(`[鲸鱼记忆] 自动日记失败：${e?.message ?? e}`));
+        } catch (e) { log.error(`[鲸鱼记忆] 自动日记定时器异常：${e?.message ?? e}`); }
+      }, 60 * 1000);
+      timer.unref?.();
+      try { bot.onDispose?.(() => clearInterval(timer)); } catch { /* ignore */ }
+      log.info(`[鲸鱼记忆] 自动日记已启用：每天 ${cfgOf().diaryTime || '23:55'}（${cfgOf().diaryTz || 'Asia/Shanghai'}）`);
+      return timer;
+    })();
+
+    // 补写：从 diaryBackfillFrom 到昨天，按 marker 决定「跳过 / 只重试失败的 / 全量」。
+    // 旧版把「已有日记」也记成 fail，写出 {ok:0,fail:19} 之后认定跑过、永远不再重试；
+    // 这里改成 ok/skip/fail 三账，失败的日期进 pending，下次启动只补那几天。
+    const diaryBackfill = (() => {
+      const from = String(cfgOf().diaryBackfillFrom || '').trim();
+      if (!from || !on()) return null;
+      if (!diaryIsDate(from)) {
+        log.warn(`[鲸鱼记忆] diaryBackfillFrom 格式不对：${from}（要 YYYY-MM-DD），本次不补`);
+        return null;
+      }
+      const force = cfgOf().diaryBackfillForce !== false;
+      const markerPath = path.join(memDir, '.diary-backfill-done.json');
+      const writeMarker = (obj) => {
+        try { fs.mkdirSync(memDir, { recursive: true }); } catch { /* ignore */ }
+        fs.writeFileSync(markerPath, JSON.stringify(obj), 'utf8');
+      };
+      const boot = setTimeout(async () => {
+        try {
+          let marker = null;
+          try { marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')); } catch { marker = null; }
+          const today = diaryGen.day();
+          const plan = diaryNextBackfillAction({ marker, from, today, timeZone: diaryGen.tzOf(), force });
+          if (plan.mode === 'skip') {
+            log.info(`[鲸鱼记忆] 补写已完成过（${plan.reason}），跳过；要重跑请删 ${markerPath} 或换 from`);
+            return;
+          }
+
+          let dates = plan.dates;
+          if (plan.mode !== 'full-force') {
+            // 不覆盖已有：只补缺失的（retry 的 pending 里也可能已经被手动补上）
+            dates = dates.filter((d) => !state.diary[d]);
+            if (!dates.length) {
+              writeMarker(diaryMakeBackfillMarker({ from, skip: plan.dates.length, fail: 0 }));
+              log.info('[鲸鱼记忆] 补写范围内没有缺失的日记，标记完成');
+              return;
+            }
+          }
+
+          log.info(`[鲸鱼记忆] 开始补写 ${dates.length} 天（${plan.mode}；${from} → 昨天）`);
+          let ok = 0;
+          let skip = 0;
+          let fail = 0;
+          const pending = [];
+          const errors = [];
+          for (const d of dates) {
+            try {
+              const r = await diaryGen.generate(d, { force: plan.mode === 'full-force' });
+              if (r.ok) ok += 1;
+              else if (r.skipped) skip += 1;
+              else {
+                fail += 1;
+                pending.push(d);
+                errors.push(`${d}: ${r.error}`);
+                log.info(`[鲸鱼记忆] 补写 ${d} 跳过：${r.error}`);
+              }
+            } catch (e) {
+              fail += 1;
+              pending.push(d);
+              errors.push(`${d}: ${e?.message ?? e}`);
+              log.warn(`[鲸鱼记忆] 补写 ${d} 失败：${e?.message ?? e}`);
+            }
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+          writeMarker(diaryMakeBackfillMarker({ from, ok, skip, fail, pending, errors }));
+          log.info(`[鲸鱼记忆] 补写结束：成功 ${ok} 天，已有 ${skip} 天，失败 ${fail} 天`
+            + (fail ? `（已记 pending，下次启动只补这 ${fail} 天）` : ''));
+        } catch (e) { log.error(`[鲸鱼记忆] 补写任务异常：${e?.message ?? e}`); }
+      }, 15000);
+      boot.unref?.();
+      try { bot.onDispose?.(() => clearTimeout(boot)); } catch { /* ignore */ }
+      return boot;
+    })();
+
     // ── 会话标识（认人只看 QQ 号；chatKey 由内核给出）───────────────────
     const lineKeyOf = (ev) => {
       if (!ev) return null;
@@ -254,12 +467,25 @@ export default {
           const names = Object.values(state.impressions).map((im) => im?.name).filter(Boolean);
           if (isRecallCue(text, names)) {
             const hits = searchArchive(db, key, text, 3);
+            // 私聊里也要能翻到群里的事：跨会话补一轮，标明出处，别让她以为「群里没记忆」
+            if (String(key).startsWith('private:')) {
+              try {
+                for (const e of searchArchiveAny(db, text, 2, key)) {
+                  hits.push({ ...e, _cross: String(e.key).startsWith('group:') ? '群里' : '别的会话' });
+                }
+              } catch { /* 跨会话失败不影响本会话回忆 */ }
+            }
             const off = detectDayOffset(text);
             const dayItems = off ? searchByDay(db, key, off, 15) : [];
-            const lines = [...hits, ...dayItems].slice(0, 6).map((e) => {
-              const who = e.self ? '我' : (String(e.sender || '') || '他');
-              return `${who}：${recallTextOf(e, now)}`;
-            }).filter((l) => !/：$/.test(l));
+            const seen = new Set();
+            const lines = [...hits, ...dayItems].map((e) => {
+              const id = `${e.key ?? key}#${e.id ?? ''}`;
+              if (seen.has(id)) return '';
+              seen.add(id);
+              const tag = e._cross ? `【${e._cross}】` : '';
+              const who = e.self ? '我' : (String(e.sender || '').trim() || '对方');
+              return `${tag}${who}：${recallTextOf(e, now)}`;
+            }).filter((l) => l && !/：$/.test(l)).slice(0, 6);
             if (lines.length) {
               recall = '【自动回忆｜系统检索到的旧话，供你参考，不是对方刚说的】\n' + lines.join('\n');
             }
@@ -434,7 +660,7 @@ export default {
 
     // ── 工具：whale_search_history（按关键词翻旧话，全量档案）────────────
     tool('whale_search_history', {
-      description: '按关键词翻本会话的历史原话（全文检索，想不起旧原话时用）。返回的是当时真实说过的话。',
+      description: '按关键词翻历史原话（全文检索，想不起旧原话时用）。默认本会话；传 target 可以翻别的会话——私聊里也能查群里发生过的事，返回里 self=true 的是你自己说过的话。',
       parameters: {
         q: { type: 'string', required: true, description: '要搜的关键词' },
         target: { type: 'string', description: '会话目标 group:群号 或 private:QQ号；不填默认本轮会话' },

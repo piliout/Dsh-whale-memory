@@ -59,6 +59,17 @@
 - **检索四段式**：token 切分 → FTS `OR`（≥3 字）→ **2-gram IDF 打分**（`skipRecent=40` 排除刚说的话、`POOL_LIMIT=2000` 限量、30 秒进程内缓存）→ 字面 `LIKE` 兜底（2 字词）。
 - **分级降级**：0–30 天原文（回忆 90 字）→ 30–90 天打折（18 字 +「记不清细节」）→ 超过 `archiveDays`（默认 90）正文清空、只留关键词（**关键词仍参与打分与 LIKE，仍可搜**）。
 - **自动回忆触发词（已收窄）**：`上次/之前/那次/以前/记得/回忆/说过/聊过/提到/问过/昨天/昨晚/昨夜/前天/上周/上个星期` + 印象里的人名（≥2 字）。**不含**「那个/有没有/是不是」，避免每句都触发检索。
+- **跨会话回忆（2026-11-19）**：私聊里问「上次群里说的…」时，本会话搜完再跨会话补一轮（`searchArchiveAny`，最多 2 条），行首标 `【群里】` / `【别的会话】`；群聊不做反向跨查，避免把私聊内容带进群。
+
+## 自动日记（生成 / 补写 / 落 md）
+
+- **每天一篇**：到 `diaryTime`（默认 `23:55`，按 `diaryTz`）让后台模型按**当天私聊原话**写一篇 180–260 字的第一人称日记；当天不足 8 条互动不写。
+- **取料**：`archive.db` 里 `private:<adminQq>` 当天的全部消息。≤8000 字全量喂；超了按「关键词 / 情绪 / 问句 / 长消息」打分，再补每小时首尾与最后 20 条锚点，单条先裁到 300 字，避免一条长粘贴吃光预算。
+- **不并发**：同一日期在进程内只有一次生成（`inflight` 表）。定时器 60 秒一跳、模型最长 6 分钟，没有这张表会在同一晚重复烧 2–6 次 token。
+- **补写**：`diaryBackfillFrom` 填 `YYYY-MM-DD`，启动 15 秒后从这天补到**昨天**（最多 60 天）。记账分 `ok / skip / fail` 三账：失败日期写进 `pending`，下次启动**只补那几天**；全部成功才写 `done`。旧版把「已有日记」也记成 fail，写出 `{ok:0,fail:19}` 后永久不再重试，这个坑已修。
+- **重跑**：删数据目录下的 `.diary-backfill-done.json`，或换一个 `from`。
+- **落 md**：`diaryDir` 填了就把每篇另存 `<目录>/YYYY-MM/YYYY-MM-DD-私聊.md`；留空只进库。
+- **换模型**：`diaryProvider` + `diaryModel` 必须成对填；指定模型失败会自动回退默认模型，不会漏写当天。
 
 ## 注入方式（`injectMode`）
 
@@ -80,7 +91,7 @@
 | `whale_memory_query` | `mcp__qq__whale_memory_query` | 查本会话记忆快照 + 最近日记 |
 | `whale_memory_remove` | `mcp__qq__whale_memory_remove` | 按 id 或原文删除 |
 | `whale_diary_save` | `mcp__qq__whale_diary_save` | 写私聊日记 |
-| `whale_search_history` | `mcp__qq__whale_search_history` | 按关键词翻本会话历史原话（全文检索） |
+| `whale_search_history` | `mcp__qq__whale_search_history` | 按关键词翻历史原话（全文检索）；默认本会话，传 `target` 可翻别的会话 |
 
 > **为什么不叫 `memory_append`**：内核把它留给「群记忆积累后台任务」，并用 `MAINT_ALLOWED_TOOLS` 守卫——普通 QQ 会话调用同名工具会直接抛错（「这个工具只能由后台任务调用」）。所以本插件工具一律 `whale_` 前缀。
 
@@ -89,6 +100,7 @@
 | 命令 | 权限 | 作用 |
 |---|---|---|
 | `/memory` | 主人（`master`） | 回一条本会话记忆快照；零 token（不叫模型） |
+| `/memory-graph` | 主人（`master`） | 生成 3D 记忆网络 HTML，落到数据目录并回路径 |
 
 ## 配置项（控制台「鲸鱼记忆」页）
 
@@ -105,6 +117,14 @@
 | `traitCap` | `8` | 单个群友最多保留几条印象标签 |
 | `recallEnabled` | `true` | 自动回忆开关 |
 | `archiveDays` | `90` | 原文保留天数（超期只留关键词） |
+| `diaryDir` | `''` | 日记另存 md 目录；留空只进库 |
+| `diaryAuto` | `true` | 每天自动写日记 |
+| `diaryTime` | `23:55` | 自动日记时间 `HH:mm`（按 `diaryTz`） |
+| `diaryTz` | `Asia/Shanghai` | 自动日记时区；**切天也用它**，不是写死 +08:00 |
+| `diaryProvider` | `''` | 自动日记模型提供商；留空用默认。要和 `diaryModel` 成对填 |
+| `diaryModel` | `''` | 自动日记模型名；与 `diaryProvider` 成对 |
+| `diaryBackfillFrom` | `''` | 补写起点 `YYYY-MM-DD`；启动后补到昨天，最多 60 天 |
+| `diaryBackfillForce` | `true` | 新范围首批是否覆盖已有日记；**失败重试永远不覆盖** |
 
 除 `dir` 外的配置**热改即生效**（代码里每次回调现读 `bot.cfg`，不在 `setup` 顶部解构）。
 
@@ -157,10 +177,14 @@ node build-graph.mjs "<数据目录>/whale-memory.json" "<数据目录>/memory-g
 ## 测试
 
 ```bash
-node test/smoke.mjs             # 记忆核心（15 项）
-node test/archive-smoke.mjs     # 归档检索（11 项）
+node test/smoke.mjs                # 记忆核心（15 项）
+node test/archive-smoke.mjs        # 归档检索（11 项）
+node test/diary-gen-smoke.mjs      # 自动日记纯逻辑：时区日界 / 取样 / 补写记账（15 项）
+node test/diary-mirror-smoke.mjs   # 日记落 md（10 项）
 node test/host-contract-smoke.mjs  # 接线层：假宿主按契约 v1 跑（18 项）
 ```
+
+合计 **69 项**。时区用例覆盖 `Asia/Shanghai`、`UTC`、`America/New_York` 的 23h/25h 夏令时日。
 
 ## 文件
 
@@ -169,15 +193,34 @@ whale-memory/
 ├── index.js                    # 子插件入口（契约 v1：passive-tap / before-turn / registerTool / onAfterSend）
 ├── lib/memory.js               # 结构化记忆核心（无依赖，可单测）
 ├── lib/archive.js              # 消息归档 + FTS5 检索 + 降级 + 触发词
+├── lib/diary.js                # 自动日记纯逻辑：时区日界 / 转录取样 / 补写计划与记账
 ├── lib/graph.js                # 记忆网络 HTML 生成（纯函数，插件与 CLI 共用）
 ├── migrate.mjs                 # 从 qq-bridge state/ 迁移（含归档）
 ├── backfill-diary.mjs          # 补迁漏迁的日记（只补日记、自动备份）
 ├── build-graph.mjs             # 生成可视化记忆网络 HTML（3D 神经元）
 ├── examples/sample-data.json   # 脱敏示例数据（生成 README 说明图用）
 ├── docs/                       # README 说明图（脱敏）
-├── test/                       # smoke(15) + archive-smoke(11) + host-contract-smoke(18)
+├── test/                       # smoke(15) + archive(11) + diary-gen(15) + diary-mirror(10) + host-contract(18)
 ├── package.json / README.md / LICENSE / .gitignore
 ```
+
+## 变更记录
+
+### v0.2.0（2026-11-22）
+
+把 11-18/19 在线上长出来、但没回仓的「自动日记 + 跨会话回忆」并回来，同时修掉部署里真踩到的三个坑：
+
+- **自动日记**：每天到点按当天私聊原话生成，支持补写、指定模型、落 md；同一日期 in-flight 去重。
+- **跨会话回忆**：私聊问「群里那次」时能翻群归档，行首标出处；群聊不反向查私聊。
+- **修时区**：日界与「现在几点」统一走 `diaryTz`，不再写死 `+08:00`；补写日期列表也按时区算，DST 日 23h/25h 正确。
+- **修补写记账**：`ok/skip/fail` 三账，失败进 `pending`，下次只补失败日；旧版 `{ok:0,fail:19}` 的「假完成」不会再挡住重试。
+- **修并发**：60 秒定时器遇到最长 6 分钟的生成，同一天可能并发写多篇；加 `inflight` 表后只烧一次模型。
+- **日记走 `saveDiary`**：自动生成也走同一条写入路径（校验日期、带 `key`），md frontmatter 不再缺字段。
+- 新增 `lib/diary.js` 与 `test/diary-gen-smoke.mjs`（15 项），README 补自动日记章节与配置。
+
+### v0.1.0
+
+首个可用版本：结构化记忆（话题/念头/印象/教训/日记）+ SQLite FTS5 归档 + 自动回忆 + 3D 记忆网络。
 
 ## License
 
