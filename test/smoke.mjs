@@ -5,7 +5,8 @@ import path from 'node:path';
 import {
   createState, normalizeState, appendMemory, removeMemory,
   saveDiary, recentDiary, formatMemorySnapshot, capImpressions, validChatKey,
-  configureLimits, saveState, loadState, stateFile,
+  configureLimits, currentLimits, saveState, loadState, stateFile,
+  isStubImpression, impressionScore, pruneStubs,
 } from '../lib/memory.js';
 
 let pass = 0, fail = 0;
@@ -155,6 +156,100 @@ check('写盘前留 .bak（且不被连续写冲掉）', () => {
   assert.equal(bak2.lessons.length, 1);
   assert.equal(loadState(d).lessons.length, 3);
   fs.rmSync(d, { recursive: true, force: true });
+});
+
+// ── 印象末位淘汰：互动量 × 时间衰减 ──────────────────────────────────
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = Date.UTC(2026, 10, 25, 2, 0, 0);
+
+check('isStubImpression 只认「全是占位」', () => {
+  assert.ok(isStubImpression({ traits: ['新面孔，待观察'] }));
+  assert.ok(isStubImpression({ traits: [] }));
+  assert.ok(!isStubImpression({ traits: ['新面孔，待观察', '爱聊硬件'] }));
+  assert.ok(!isStubImpression({ traits: ['爱聊硬件'] }));
+});
+
+check('impressionScore：越近越高、越多越高、占位打对折', () => {
+  const base = { traits: ['爱聊'], interactionCount: 10, lastSeenAt: NOW };
+  assert.ok(impressionScore(base, NOW) > impressionScore({ ...base, lastSeenAt: NOW - 30 * DAY }, NOW));
+  assert.ok(impressionScore(base, NOW) > impressionScore({ ...base, interactionCount: 3 }, NOW));
+  const stub = { traits: ['新面孔，待观察'], interactionCount: 10, lastSeenAt: NOW };
+  const real = { traits: ['爱聊'], interactionCount: 10, lastSeenAt: NOW };
+  assert.ok(impressionScore(real, NOW) > impressionScore(stub, NOW));
+  // 无 lastSeenAt 的脏数据按一年没露面算，几乎必先出局
+  assert.ok(impressionScore({ traits: ['爱聊'], interactionCount: 5 }, NOW) < impressionScore({ traits: ['爱聊'], interactionCount: 5, lastSeenAt: NOW - 90 * DAY }, NOW));
+});
+
+check('capImpressions：真实印象池内，低互动 + 久远的先出局', () => {
+  const before = currentLimits().impressionCap;
+  try {
+    configureLimits({ impressionCap: 10 });
+    const s = createState();
+    for (let i = 0; i < 10; i++) {
+      s.impressions[`qq:1000${i}`] = { uid: `1000${i}`, name: `常客${i}`, traits: ['天天冒泡'], interactionCount: 200, lastSeenAt: NOW - DAY };
+    }
+    // 低频老号：只来 3 次、两个月没露面
+    s.impressions['qq:20001'] = { uid: '20001', name: '低频老号', traits: ['偶尔冒泡'], interactionCount: 3, lastSeenAt: NOW - 60 * DAY };
+    const dropped = capImpressions(s, NOW);
+    assert.equal(dropped, 1);
+    assert.ok(!s.impressions['qq:20001'], '低频久远的必须走');
+    assert.equal(Object.keys(s.impressions).length, 10);
+    assert.ok(s.impressions['qq:10000'], '常客一个都不能误杀');
+  } finally { configureLimits({ impressionCap: before }); }
+});
+
+check('capImpressions：占位不占真实名额，空壳挤不掉群友', () => {
+  const before = currentLimits().impressionCap;
+  try {
+    configureLimits({ impressionCap: 10 }); // 占位上限同源 = max(10, 4) = 10
+    const s = createState();
+    for (let i = 0; i < 10; i++) {
+      s.impressions[`qq:5000${i}`] = { uid: `5000${i}`, name: `常客${i}`, traits: ['天天冒泡'], interactionCount: 120, lastSeenAt: NOW - DAY };
+    }
+    // 11 个空壳：全在占位池，占位上限 10 → 只淘汰分数最低那个
+    for (let i = 0; i < 11; i++) {
+      s.impressions[`qq:6000${i}`] = { uid: `6000${i}`, name: `空壳${i}`, traits: ['新面孔，待观察'], interactionCount: 2 + i, lastSeenAt: NOW - (11 - i) * DAY };
+    }
+    const dropped = capImpressions(s, NOW);
+    assert.equal(dropped, 1, '只该在占位池里淘汰 1 个');
+    assert.ok(!s.impressions['qq:60000'], '占位池里分最低的先走（互动 2、最久没来）');
+    assert.equal(Object.keys(s.impressions).filter((k) => k.startsWith('qq:5')).length, 10, '10 个真实印象一个不动');
+    assert.equal(Object.keys(s.impressions).filter((k) => k.startsWith('qq:6')).length, 10, '占位裁到 10');
+  } finally { configureLimits({ impressionCap: before }); }
+});
+
+check('capImpressions：真实池满时，新来的低频老号让位而不是空壳', () => {
+  const before = currentLimits().impressionCap;
+  try {
+    configureLimits({ impressionCap: 10 });
+    const s = createState();
+    for (let i = 0; i < 7; i++) {
+      s.impressions[`qq:4000${i}`] = { uid: `4000${i}`, name: `常客${i}`, traits: ['天天冒泡'], interactionCount: 150, lastSeenAt: NOW - DAY };
+    }
+    // 空壳 80 次（分数 ~40）vs 三条低频久远的真实印象（分数 <2）
+    s.impressions['qq:20002'] = { uid: '20002', name: '空壳常客', traits: ['新面孔，待观察'], interactionCount: 80, lastSeenAt: NOW - DAY };
+    const lows = [[1, 90], [2, 60], [3, 45], [5, 30]];
+    lows.forEach(([cnt, days], i) => {
+      s.impressions[`qq:2001${i}`] = { uid: `2001${i}`, name: `低频${i}`, traits: ['聊过一次'], interactionCount: cnt, lastSeenAt: NOW - days * DAY };
+    });
+    const dropped = capImpressions(s, NOW);
+    assert.equal(dropped, 1, '真实池 11 条裁到 10');
+    assert.ok(!s.impressions['qq:20010'], '90 天没来的先走');
+    assert.ok(s.impressions['qq:20002'], '空壳在另一个池子，半点没被牵连');
+    assert.ok(s.impressions['qq:20011'], '60 天没来的这次还在（只超 1 条）');
+  } finally { configureLimits({ impressionCap: before }); }
+});
+
+check('pruneStubs：占位超 21 天腾名额，有内容的和新鲜的不动', () => {
+  const s = createState();
+  s.impressions['qq:30001'] = { uid: '30001', name: '老空壳', traits: ['新面孔，待观察'], interactionCount: 4, lastSeenAt: NOW - 22 * DAY };
+  s.impressions['qq:30002'] = { uid: '30002', name: '新空壳', traits: ['新面孔，待观察'], interactionCount: 2, lastSeenAt: NOW - 3 * DAY };
+  s.impressions['qq:30003'] = { uid: '30003', name: '有内容', traits: ['爱聊硬件'], interactionCount: 1, lastSeenAt: NOW - 90 * DAY };
+  const n = pruneStubs(s, NOW);
+  assert.equal(n, 1);
+  assert.ok(!s.impressions['qq:30001'], '22 天没露面的占位该清');
+  assert.ok(s.impressions['qq:30002'], '3 天前的占位留着');
+  assert.ok(s.impressions['qq:30003'], '有真实印象的不归 pruneStubs 管');
 });
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);

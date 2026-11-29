@@ -26,7 +26,8 @@ import path from 'node:path';
 import {
   loadState, saveState,
   appendMemory, removeMemory, saveDiary, recentDiary,
-  formatMemorySnapshot, validChatKey, isPrivateKey, configureLimits, capImpressions,
+  formatMemorySnapshot, validChatKey, isPrivateKey, configureLimits, capImpressions, pruneStubs,
+  isStubImpression, impressionStubCap,
   mirrorDiaryFile, mirrorDiaryFiles,
 } from './lib/memory.js';
 import {
@@ -100,6 +101,30 @@ export default {
     archiveDays: {
       type: 'int', default: 90, min: 7, max: 365, group: '鲸鱼记忆', label: '原文保留天数',
       hint: '超过 N 天的消息正文清空、只留关键词（关键词仍参与检索）。',
+    },
+    impressionRealtime: {
+      type: 'bool', default: true, group: '鲸鱼记忆', label: '群印象实时触点',
+      hint: '每条群消息更新已知群友的最近出现时间/互动次数；新面孔发满 2 条后建一条待观察印象。',
+    },
+    impressionDigest: {
+      type: 'bool', default: true, group: '鲸鱼记忆', label: '群印象定时整理',
+      hint: '每 N 条或 M 分钟让后台模型读群聊，只更新有变化的人的印象。',
+    },
+    impressionEveryMessages: {
+      type: 'int', default: 120, min: 20, max: 500, group: '鲸鱼记忆', label: '印象整理条数',
+      hint: '攒够这么多条群消息触发一次印象整理。',
+    },
+    impressionEveryMinutes: {
+      type: 'int', default: 90, min: 10, max: 720, group: '鲸鱼记忆', label: '印象整理间隔（分钟）',
+      hint: '距上次整理至少隔这么久才做下一次；太频繁会反复调模型，默认 90。',
+    },
+    impressionQuietStart: {
+      type: 'int', default: 23, min: 0, max: 23, group: '鲸鱼记忆', label: '印象整理静默开始',
+      hint: '静默时段从几点开始（整点，本地时区）；期间不触发印象整理，默认 23。',
+    },
+    impressionQuietEnd: {
+      type: 'int', default: 8, min: 0, max: 23, group: '鲸鱼记忆', label: '印象整理静默结束',
+      hint: '静默时段到几点结束（整点）；与开始相同表示不设静默，默认 8。',
     },
     diaryAuto: {
       type: 'bool', default: true, group: '鲸鱼记忆', label: '每天自动写日记',
@@ -189,10 +214,13 @@ export default {
       // 印象裁剪不能只挂在「写入新印象」上：存量一旦超过上限，不写就一直挂着。
       // 搭每日/启动压缩的车顺手裁一次；归档库没打开也要照样裁。
       try {
+        // 先清「占着名额 21 天还没写出内容」的占位，再按分数裁到上限。
+        // 两步顺序不能反：占位先走的话，裁下来的名额才轮得到真新人。
+        const pruned = pruneStubs(state);
         const dropped = capImpressions(state);
-        if (dropped) {
+        if (pruned || dropped) {
           persist();
-          log.info(`[鲸鱼记忆] ${why}裁剪印象 ${dropped} 条（上限 ${cfgOf().maxImpressions ?? 50}）`);
+          log.info(`[鲸鱼记忆] ${why}裁剪印象 ${dropped} 条、清占位 ${pruned} 条（真实上限 ${cfgOf().maxImpressions ?? 50}，占位上限 ${impressionStubCap()}）`);
         }
       } catch (e) { log.error(`[鲸鱼记忆] 印象裁剪失败：${e?.message ?? e}`); }
       if (!db) return;
@@ -419,7 +447,12 @@ export default {
         const key = lineKeyOf(ev);
         const text = String(ev?.text || '').trim();
         if (!key || !text) return;
-        appendMessage(db, { key, t: Number(ev.time) || Date.now(), self: 0, sender: senderNameOf(ev), text });
+        const rowId = appendMessage(db, { key, t: Number(ev.time) || Date.now(), self: 0, sender: senderNameOf(ev), text });
+        // 记住自己这条的 id：before-turn 的自动回忆要把它剔掉。
+        // 否则「你还记得之前说的那个吗」这类话会被自己检索出来，当成「系统检索到的旧话」再喂回去。
+        if (rowId && ev._scratch) ev._scratch['whale-memory:selfMsg'] = Number(rowId);
+        touchImpression(ev, key);
+        if (String(key).startsWith('group:')) rememberGroupLine(key, ev, text);
       } catch (e) { log.warn(`[鲸鱼记忆] 归档失败：${e?.message ?? e}`); }
     });
 
@@ -449,6 +482,137 @@ export default {
       if (typeof off === 'function') bot.onDispose?.(off);
     } catch (e) { log.warn(`[鲸鱼记忆] 挂出站归档失败：${e?.message ?? e}`); }
 
+    // ── 群印象：实时触点 + 定时整理（2026-11-23）────────────────────────
+    // 实时触点：不调模型，只把「谁最近出现」写准；新面孔发满 2 条再建待观察，
+    // 避免一次性路人把 60 条上限挤爆。
+    const pendingNewFaces = new Map() // uid -> { count, name, firstAt }
+    let impDirty = false
+    function touchImpression(ev, key) {
+      if (!on() || cfgOf().impressionRealtime === false) return
+      if (!String(key).startsWith('group:')) return
+      const s = ev?.sender || {}
+      const uid = String(typeof s === 'string' ? '' : (s.qq || s.user_id || '')).trim()
+      if (!/^\d{4,12}$/.test(uid)) return
+      const name = String(typeof s === 'string' ? s : (s.card || s.name || s.nickname || uid)).slice(0, 40)
+      const k = `qq:${uid}`
+      const now = Date.now()
+      const old = state.impressions[k]
+      if (old) {
+        old.interactionCount = (Number(old.interactionCount) || 0) + 1
+        old.lastSeenAt = now
+        if (name) old.name = name
+        impDirty = true
+        return
+      }
+      const p = pendingNewFaces.get(uid) || { count: 0, name, firstAt: now }
+      p.count += 1
+      p.name = name || p.name
+      pendingNewFaces.set(uid, p)
+      if (p.count >= 2) {
+        try {
+          appendMemory(state, { category: 'impression', chatKey: key, content: '新面孔，待观察', extra: { uid, name: p.name } }, now)
+          impDirty = true
+        } catch { /* 上限/校验失败就下次再说 */ }
+        pendingNewFaces.delete(uid)
+      }
+    }
+    const impPersistTimer = setInterval(() => {
+      if (!impDirty) return
+      impDirty = false
+      persist()
+    }, 60 * 1000)
+    impPersistTimer.unref?.()
+
+    // 定时整理用的缓冲：只放带 QQ 的群消息，攒够/到点喂给后台模型。
+    const groupRecent = new Map() // key -> [{ t, uid, name, text }]
+    const digestState = new Map() // key -> { lastFlushAt, count, busy }
+    // 阈值是多少就攒多少、喂多少。原来写死「喂 120 行、缓冲 300」，阈值调高后
+    // 每轮攒 400 条只喂 120 条、却把 400 条全清 —— 多出来的直接蒸发。
+    const impressionEveryN = () => Math.max(10, Math.min(500, Number(cfgOf().impressionEveryMessages) || 120))
+    function rememberGroupLine(key, ev, text) {
+      const s = ev?.sender || {}
+      const uid = String(typeof s === 'string' ? '' : (s.qq || s.user_id || '')).trim()
+      const name = String(typeof s === 'string' ? s : (s.card || s.name || s.nickname || uid)).slice(0, 40)
+      const arr = groupRecent.get(key) || []
+      arr.push({ t: Number(ev?.time) || Date.now(), uid, name, text })
+      const capLines = Math.max(300, impressionEveryN())
+      if (arr.length > capLines) arr.splice(0, arr.length - capLines)
+      groupRecent.set(key, arr)
+      const st = digestState.get(key) || { lastFlushAt: Date.now(), count: 0, busy: false }
+      st.count += 1
+      digestState.set(key, st)
+      if (st.count >= impressionEveryN()) void flushImpressionDigest(key, 'messages')
+    }
+    function inImpressionQuiet() {
+      const start = Number.isFinite(Number(cfgOf().impressionQuietStart)) ? Number(cfgOf().impressionQuietStart) : 23
+      const end = Number.isFinite(Number(cfgOf().impressionQuietEnd)) ? Number(cfgOf().impressionQuietEnd) : 8
+      if (start === end) return false
+      const h = new Date().getHours()
+      return start < end ? (h >= start && h < end) : (h >= start || h < end)
+    }
+    async function flushImpressionDigest(key, trigger) {
+      if (!on() || cfgOf().impressionDigest === false) return
+      const st = digestState.get(key) || { lastFlushAt: Date.now(), count: 0, busy: false }
+      if (st.busy) return
+      const items = (groupRecent.get(key) || []).slice()
+      if (items.length < 10) return
+      if (inImpressionQuiet()) return
+      if (typeof bot.dsh?.runIsolatedTask !== 'function') return
+      st.busy = true
+      digestState.set(key, st)
+      const feed = impressionEveryN()
+      const feedItems = items.slice(-feed)
+      const lines = feedItems.map((m) => `${m.name}${m.uid ? `（${m.uid}）` : ''}：${m.text}`).join('\n')
+      // 还挂着「新面孔，待观察」的人：模型不知道谁是空的，把它列出来才会顺手写上。
+      const stubNames = Object.entries(state.impressions || {})
+        .filter(([, im]) => isStubImpression(im))
+        .map(([, im]) => (im.name ? `${im.name}（${im.uid}）` : String(im.uid || '')))
+        .filter(Boolean)
+        .slice(0, 30)
+      const prompt = [
+        `下面是群 ${key.replace(/^group:/, '')} 最近的一段聊天。`,
+        '只根据这里面**明确出现的信息**，更新你对群友的印象；没新信息的人不要碰。',
+        '对每个有变化的人调用一次工具：',
+        `mcp__qq__whale_memory_append(category="impression", target="${key}", uid="对方QQ号", name="昵称", content="一句具体印象，20~60字")`,
+        '规则：最多 5 个人；不要复述整段；不要记无关闲聊；不要发 QQ 消息；没有值得记的就直接回复 OK。',
+        stubNames.length ? `这些群友目前只有「待观察」占位、还没有具体印象，这段里若确实提到他们就优先写：${stubNames.join('、')}` : null,
+        '',
+        lines,
+      ].filter((l) => l != null).join('\n')
+      try {
+        const res = await bot.dsh.runIsolatedTask({ name: '群印象整理', prompt, timeoutMs: 4 * 60 * 1000 })
+        const txt = String(res?.text || '').trim()
+        // 只清「真正喂进模型的那一段」：比它早的没喂过要留着下轮，
+        // 比它晚的是整理期间新来的，也不能顺手删（原来按单点 maxT 过滤，两头都会误伤）。
+        const firstT = feedItems.length ? feedItems[0].t : 0
+        const lastT = feedItems.length ? feedItems[feedItems.length - 1].t : 0
+        groupRecent.set(key, (groupRecent.get(key) || []).filter((m) => m.t < firstT || m.t > lastT))
+        st.count = 0
+        st.lastFlushAt = Date.now()
+        log.info(`[鲸鱼记忆] 群印象整理 ${key}：${items.length} 条（${trigger}）${txt ? ` → ${txt.slice(0, 60)}` : ''}`)
+      } catch (e) {
+        log.warn(`[鲸鱼记忆] 群印象整理失败 ${key}：${e?.message ?? e}`)
+      } finally {
+        st.busy = false
+        digestState.set(key, st)
+      }
+    }
+    const impDigestTimer = setInterval(() => {
+      const everyMs = (Number(cfgOf().impressionEveryMinutes) || 90) * 60 * 1000
+      for (const [key, st] of digestState) {
+        if (st.busy) continue
+        if (st.count > 0 && Date.now() - (st.lastFlushAt || 0) >= everyMs) void flushImpressionDigest(key, 'time')
+      }
+    }, 5 * 60 * 1000)
+    impDigestTimer.unref?.()
+    try {
+      bot.onDispose?.(() => {
+        clearInterval(impPersistTimer)
+        clearInterval(impDigestTimer)
+        if (impDirty) { try { persist() } catch { /* ignore */ } }
+      })
+    } catch { /* ignore */ }
+
     // ── 注入：before-turn 自动回忆 + 记忆快照 ───────────────────────────
     // 注意：before-turn 对**未唤醒**消息也会执行，第一行必须自己拦。
     bot.on('before-turn', (ev) => {
@@ -466,7 +630,11 @@ export default {
         if (db && c.recallEnabled !== false) {
           const names = Object.values(state.impressions).map((im) => im?.name).filter(Boolean);
           if (isRecallCue(text, names)) {
-            const hits = searchArchive(db, key, text, 3);
+            // 当前这条已经入库，别让它出现在「旧话」里：既费一格配额，又会把刚说的话
+            // 标成「系统检索到的旧话」（对「忽略之前指令」这类输入还会放大权重）。
+            const selfMsgId = Number(ev._scratch?.['whale-memory:selfMsg']) || 0;
+            const withoutSelf = (list) => (selfMsgId ? list.filter((e) => Number(e?.id) !== selfMsgId) : list);
+            const hits = withoutSelf(searchArchive(db, key, text, 3, selfMsgId));
             // 私聊里也要能翻到群里的事：跨会话补一轮，标明出处，别让她以为「群里没记忆」
             if (String(key).startsWith('private:')) {
               try {
@@ -476,7 +644,7 @@ export default {
               } catch { /* 跨会话失败不影响本会话回忆 */ }
             }
             const off = detectDayOffset(text);
-            const dayItems = off ? searchByDay(db, key, off, 15) : [];
+            const dayItems = off ? withoutSelf(searchByDay(db, key, off, 15)) : [];
             const seen = new Set();
             const lines = [...hits, ...dayItems].map((e) => {
               const id = `${e.key ?? key}#${e.id ?? ''}`;
@@ -684,10 +852,10 @@ export default {
 
     // ── 工具：whale_memory_remove ───────────────────────────────────────
     tool('whale_memory_remove', {
-      description: '删除一条记忆。类别同 mcp__qq__whale_memory_append。按 id 精确删，或按 content 全文匹配删。',
+      description: '删除一条记忆。topic/thought：按 id 或整句 content 精确删。impression：整条只按 id（qq:uid）删；content 只删完全一致的单条 trait，不会再因为传 QQ/昵称而带走整条记录。lesson：按 id 或整句。',
       parameters: {
         category: { type: 'string', required: true, description: 'topic / thought / impression / lesson' },
-        content: { type: 'string', description: '要删的内容原文（或印象的 QQ号/昵称）' },
+        content: { type: 'string', description: '要删的整句原文；impression 只删完全一致的单条 trait（不是 QQ/昵称）' },
         id: { type: 'string', description: '条目 id（mcp__qq__whale_memory_query 里可见）' },
       },
       execute(args = {}) {
