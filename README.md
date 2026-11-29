@@ -211,14 +211,14 @@ node build-graph.mjs "<数据目录>/whale-memory.json" "<数据目录>/memory-g
 ## 测试
 
 ```bash
-node test/smoke.mjs                # 记忆核心（15 项）
-node test/archive-smoke.mjs        # 归档检索（11 项）
+node test/smoke.mjs                # 记忆核心（21 项）
+node test/archive-smoke.mjs        # 归档检索（17 项）
 node test/diary-gen-smoke.mjs      # 自动日记纯逻辑：时区日界 / 取样 / 补写记账（15 项）
 node test/diary-mirror-smoke.mjs   # 日记落 md（10 项）
 node test/host-contract-smoke.mjs  # 接线层：假宿主按契约 v1 跑（18 项）
 ```
 
-合计 **69 项**。时区用例覆盖 `Asia/Shanghai`、`UTC`、`America/New_York` 的 23h/25h 夏令时日。
+合计 **81 项**。时区用例覆盖 `Asia/Shanghai`、`UTC`、`America/New_York` 的 23h/25h 夏令时日。
 
 ## 文件
 
@@ -234,11 +234,29 @@ whale-memory/
 ├── build-graph.mjs             # 生成可视化记忆网络 HTML（3D 神经元）
 ├── examples/sample-data.json   # 脱敏示例数据（生成 README 说明图用）
 ├── docs/                       # README 说明图（脱敏）
-├── test/                       # smoke(15) + archive(11) + diary-gen(15) + diary-mirror(10) + host-contract(18)
+├── test/                       # smoke(21) + archive(17) + diary-gen(15) + diary-mirror(10) + host-contract(18)
 ├── package.json / README.md / LICENSE / .gitignore
 ```
 
 ## 变更记录
+
+### v0.4.0（2026-11-30）
+
+按《类人记忆系统升级改造方案》落地第一阶段 + 核心机制，目标是「短期记忆清晰、长期留住深刻记忆、关键词多跳联想」：
+
+- **修 >90 天压缩检索断层（P0）**：`extractKeywords` 从「孤立 2-gram」改为「邻接重叠合并」，压缩后保留 3~4 字完整词组（如「热干面」而非「热干 干面」），让实体词在 `compacted=1` 后仍能被 `trigram` FTS5 索引召回；`searchArchive` 不再「FTS 命中即 return」，命中不足时继续走 2-gram 兜底补召回再合并去重，避免近期 1 条普通消息遮蔽远古记忆。
+- **短期记忆中间层**：`recallTextOf` 从三段升级为四段，新增 `0~48h` 档（`RECENT_CHARS=240`），近期接话尽量完整不断片。
+- **触发词纳入外号**：`isRecallCue` 认 `aliases`（外号/昵称 ≥2 字），提到外号也能触发回忆，不再只认 `name`。
+- **长期深刻记忆保护**：`msg` 表平滑加 `salience`（深刻度）/ `pinned`（免压缩）两列（`PRAGMA table_info` 检查 + `ALTER TABLE` 兼容旧库）；写 `lesson` 时自动把本会话最近 5 条原文标星 `pinned=1`，`compactArchive` 只清 `pinned=0` 的行，高光名场面不再被 90 天一锅端。
+- **群友印象双轨淘汰**：50 人上限拆成「核心老友池（20，互动 ≥30 或 coreFlag/isOwner，按历史互动+被回忆次数末位淘汰，不被短期潜水挤走）」+「活跃池（30，沿用互动 × 时间衰减评分）」，老友不再被水群新人挤掉。
+- **真实关系网络 + 两跳联想**：新增 `mem_edge` 边表（`co_occur` 人↔人 / `belongs` 人↔话题/教训 / `relates` 特征词↔节点）；`passive-tap` 按「同群 3 分钟交替发言」自动生长 co_occur 边，写 lesson 连 belongs 边；`before-turn` 做两跳扩散激活（`spreadActivate`，边权重 × 14 天半衰期衰减 × 被回忆加成），联想出的教训/群友以「记忆联想」块注入，严格 ≤2 条；co_occur 边每日 ×0.98 自然衰减。
+- 测试从 69 项扩到 **81 项**（smoke 21 / archive 17 / diary-gen 15 / diary-mirror 10 / host-contract 18），覆盖穿透检索、免压缩、双轨淘汰、扩散激活。
+
+> 说明：`graph.js` 的 3D 可视化仍用前端现算的放射/环状连线，`mem_edge` 尚未反哺图谱渲染（属下一阶段）。
+
+### v0.3.0（2026-11-23）
+
+群印象淘汰重构：占位与真实印象分池淘汰，占位打对折 + 21 天 TTL；互动量 × 时间衰减的末位淘汰打分，替代旧的「只见过一面且 7 天」二值判定。
 
 ### v0.2.0（2026-11-22）
 

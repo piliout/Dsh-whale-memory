@@ -27,12 +27,13 @@ import {
   loadState, saveState,
   appendMemory, removeMemory, saveDiary, recentDiary,
   formatMemorySnapshot, validChatKey, isPrivateKey, configureLimits, capImpressions, pruneStubs,
-  isStubImpression, impressionStubCap,
+  isStubImpression, impressionStubCap, isCoreImpression,
   mirrorDiaryFile, mirrorDiaryFiles,
 } from './lib/memory.js';
 import {
   openArchive, appendMessage, compactArchive, searchArchive, searchArchiveAny,
   recallTextOf, isRecallCue, detectDayOffset, searchByDay, invalidateSearchCache,
+  boostMessage, bumpEdge, spreadActivate, decayCoOccurEdges,
 } from './lib/archive.js';
 import {
   isDate as diaryIsDate, dayRange as diaryDayRange,
@@ -236,10 +237,16 @@ export default {
     // 每日压缩一次；启动 1 分钟后补一次（迁移进来的老数据不必等一整天）
     const compactTimer = setInterval(() => compactNow('每日'), 24 * 60 * 60 * 1000);
     const bootCompact = setTimeout(() => compactNow('启动'), 60 * 1000);
+    // 关系边每日自然衰减：co_occur 边 ×0.98，保留常联系的人，冲淡一次性偶遇
+    const edgeDecayTimer = setInterval(() => {
+      if (!db) return;
+      try { decayCoOccurEdges(db, 0.98); } catch { /* ignore */ }
+    }, 24 * 60 * 60 * 1000);
     try {
       bot.onDispose?.(() => {
         clearInterval(compactTimer);
         clearTimeout(bootCompact);
+        clearInterval(edgeDecayTimer);
         // Windows 下不关句柄，插件重载/删目录会 EPERM（文件被占用）
         try { db?.close(); } catch { /* 已关闭 */ }
         db = null;
@@ -453,6 +460,7 @@ export default {
         if (rowId && ev._scratch) ev._scratch['whale-memory:selfMsg'] = Number(rowId);
         touchImpression(ev, key);
         if (String(key).startsWith('group:')) rememberGroupLine(key, ev, text);
+        if (String(key).startsWith('group:')) trackCoOccur(key, ev, text);
       } catch (e) { log.warn(`[鲸鱼记忆] 归档失败：${e?.message ?? e}`); }
     });
 
@@ -526,6 +534,33 @@ export default {
     // 定时整理用的缓冲：只放带 QQ 的群消息，攒够/到点喂给后台模型。
     const groupRecent = new Map() // key -> [{ t, uid, name, text }]
     const digestState = new Map() // key -> { lastFlushAt, count, busy }
+
+    // ── 关系边维护（零大模型调用，纯规则生长）────────────────────────
+    // co_occur（人↔人）：同一群 3 分钟内两人先后发言，双向边 +0.5。
+    // 用 per-group 的「最近发言者」滚动窗口（最多保留 8 人）判断交替互动。
+    const coOccurRecent = new Map(); // key -> [{ uid, t }]
+    function trackCoOccur(key, ev, text) {
+      try {
+        const s = ev?.sender || {};
+        const uid = String(typeof s === 'string' ? '' : (s.qq || s.user_id || '')).trim();
+        if (!/^\d{4,12}$/.test(uid)) return;
+        const now = Number(ev?.time) || Date.now();
+        const win = coOccurRecent.get(key) || [];
+        // 3 分钟窗口内出现过的人，与当前发言者连一条 co_occur 边
+        for (const p of win) {
+          if (p.uid === uid) continue;
+          if (now - p.t <= 3 * 60 * 1000) {
+            bumpEdge(db, `qq:${p.uid}`, `qq:${uid}`, 'co_occur', 0.5);
+          }
+        }
+        // 滚动窗口：剔除超过 3 分钟的旧条目，压入当前，最多留 8 人
+        const fresh = win.filter((p) => now - p.t <= 3 * 60 * 1000);
+        fresh.push({ uid, t: now });
+        if (fresh.length > 8) fresh.splice(0, fresh.length - 8);
+        coOccurRecent.set(key, fresh);
+      } catch { /* 边维护失败不影响主流程 */ }
+    }
+
     // 阈值是多少就攒多少、喂多少。原来写死「喂 120 行、缓冲 300」，阈值调高后
     // 每轮攒 400 条只喂 120 条、却把 400 条全清 —— 多出来的直接蒸发。
     const impressionEveryN = () => Math.max(10, Math.min(500, Number(cfgOf().impressionEveryMessages) || 120))
@@ -615,6 +650,22 @@ export default {
 
     // ── 注入：before-turn 自动回忆 + 记忆快照 ───────────────────────────
     // 注意：before-turn 对**未唤醒**消息也会执行，第一行必须自己拦。
+
+    // 被回忆计数：教训/印象被自动回忆命中一次 +1，用于排序与扩散加成（提取强化）
+    const bumpRecallCount = (kind, id) => {
+      try {
+        if (kind === 'lesson') {
+          const l = state.lessons.find((x) => String(x.id) === String(id));
+          if (l) l.recalledCount = (Number(l.recalledCount) || 0) + 1;
+        } else if (kind === 'impression') {
+          const im = state.impressions[`qq:${String(id).replace(/^qq:/, '')}`];
+          if (im) im.recalledCount = (Number(im.recalledCount) || 0) + 1;
+        }
+        // 计数轻量：攒到印象持久化定时器再落盘，不在这里频繁写
+        impDirty = true;
+      } catch { /* ignore */ }
+    };
+
     bot.on('before-turn', (ev) => {
       try {
         if (!ev?.wake || !on()) return;
@@ -625,11 +676,14 @@ export default {
         const text = String(ev.text || '');
         const now = Date.now();
 
-        // 自动回忆：触发词 / 印象人名 → 检索旧话 → recallHint
+        // 自动回忆：触发词 / 印象人名（含外号）→ 检索旧话 + 两跳扩散联想 → recallHint
         let recall = '';
         if (db && c.recallEnabled !== false) {
-          const names = Object.values(state.impressions).map((im) => im?.name).filter(Boolean);
-          if (isRecallCue(text, names)) {
+          // 印象对象（含 aliases），isRecallCue 能同时认 name 和外号
+          const impObjs = Object.values(state.impressions).map((im) => ({
+            name: im?.name, aliases: Array.isArray(im?.aliases) ? im.aliases : [],
+          }));
+          if (isRecallCue(text, impObjs)) {
             // 当前这条已经入库，别让它出现在「旧话」里：既费一格配额，又会把刚说的话
             // 标成「系统检索到的旧话」（对「忽略之前指令」这类输入还会放大权重）。
             const selfMsgId = Number(ev._scratch?.['whale-memory:selfMsg']) || 0;
@@ -658,6 +712,59 @@ export default {
               recall = '【自动回忆｜系统检索到的旧话，供你参考，不是对方刚说的】\n' + lines.join('\n');
             }
           }
+
+          // ── 两跳扩散联想（静默通道）：不依赖回忆触发词，靠 mem_edge 关系边激活 ──
+          // 锚点：发言人 + 提到的人（name/aliases 命中）。扩散出最强 2 个关联节点（教训/话题/群友），
+          // 与 FTS 旧话分开展示，标成「联想」，上限严格 2 条，避免正常聊天被频繁插嘴。
+          try {
+            const senderUid = (() => {
+              const s = ev?.sender || {};
+              return String(typeof s === 'string' ? '' : (s.qq || s.user_id || '')).trim();
+            })();
+            const seeds = [];
+            if (/^\d{4,12}$/.test(senderUid)) seeds.push(`qq:${senderUid}`);
+            for (const im of Object.values(state.impressions)) {
+              const names = [im?.name, ...(Array.isArray(im?.aliases) ? im.aliases : [])].filter(Boolean).map(String);
+              if (names.some((n) => n.length >= 2 && text.includes(n))) seeds.push(`qq:${String(im.uid || '').trim()}`);
+            }
+            if (seeds.length) {
+              const activated = spreadActivate(db, [...new Set(seeds)], {
+                topK: 2, now,
+                recallBonusOf: (node) => {
+                  // 教训/印象节点的被回忆加成：命中一次 +0.5 权重
+                  if (String(node).startsWith('lesson:')) {
+                    const id = String(node).slice(7);
+                    const l = state.lessons.find((x) => String(x.id) === id);
+                    return l ? (Number(l.recalledCount) || 0) : 0;
+                  }
+                  if (String(node).startsWith('qq:')) {
+                    const im = state.impressions[`qq:${String(node).slice(3)}`];
+                    return im ? (Number(im.recalledCount) || 0) : 0;
+                  }
+                  return 0;
+                },
+              });
+              const assoc = [];
+              for (const a of activated) {
+                const node = String(a.node);
+                if (node.startsWith('lesson:')) {
+                  const id = node.slice(7);
+                  const l = state.lessons.find((x) => String(x.id) === id);
+                  if (l) { assoc.push(`【联想·教训】${l.text}`); bumpRecallCount('lesson', id); }
+                } else if (node.startsWith('qq:')) {
+                  const im = state.impressions[`qq:${node.slice(3)}`];
+                  if (im && im.traits?.length) {
+                    const label = im.name ? `${im.name}（QQ ${im.uid}）` : `QQ ${im.uid}`;
+                    assoc.push(`【联想·群友】${label}：${im.traits.slice(-2).join('、')}`);
+                  }
+                }
+              }
+              if (assoc.length) {
+                const assocBlock = '【记忆联想｜由关系网络自动联想到的相关记忆，供你参考】\n' + assoc.join('\n');
+                recall = recall ? recall + '\n\n' + assocBlock : assocBlock;
+              }
+            }
+          } catch { /* 联想失败不影响主流程 */ }
         }
 
         if (c.injectMode === 'off') {
@@ -723,7 +830,29 @@ export default {
           content: args.content,
           extra: { uid: args.uid, name: args.name, ttlMs: Number(args.ttlMs) || undefined },
         }, Date.now());
-        if (r.ok) persist();
+        if (r.ok) {
+          persist();
+          // 写教训（lesson）是「高光记忆」信号：把本会话最近 3~5 条相关消息标星 + 置顶保护，
+          // 让这些原文免于 90 天清空（深刻记忆免死金牌）。
+          if (String(args.category) === 'lesson' && db && validChatKey(chatKey)) {
+            try {
+              const recent = db.prepare(
+                'SELECT id FROM msg WHERE key = ? ORDER BY t DESC LIMIT 5',
+              ).all(chatKey);
+              for (const m of recent) boostMessage(db, m.id, { delta: 3, pinned: true });
+            } catch { /* 标星失败不影响教训写入 */ }
+          }
+          // belongs 边：教训/话题 → 最近发言的群友（谁参与了这条教训/话题）
+          if (String(args.category) === 'lesson') {
+            const lessonId = state.lessons[state.lessons.length - 1]?.id;
+            if (lessonId && String(chatKey).startsWith('group:') && db) {
+              try {
+                const win = coOccurRecent.get(chatKey) || [];
+                for (const p of win) bumpEdge(db, `qq:${p.uid}`, `lesson:${lessonId}`, 'belongs', 2);
+              } catch { /* ignore */ }
+            }
+          }
+        }
         return r.ok ? { ok: true, ...r } : { ok: false, error: r.error };
       },
     });

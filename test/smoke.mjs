@@ -98,14 +98,15 @@ check('私聊注入群近况', () => {
 check('capImpressions 淘汰只见过一面且7天未出现', () => {
   const s = createState();
   const now = Date.now();
-  for (let i = 1; i <= 51; i++) {
-    const interactionCount = i === 51 ? 5 : 1;
-    const lastSeenAt = i === 51 ? now : now - 8 * 24 * 3600 * 1000;
+  // 活跃池（互动<30）默认上限 30：塞 31 个低互动，其中 1 个互动 5 的近期、30 个互动 1 的久远
+  for (let i = 1; i <= 31; i++) {
+    const interactionCount = i === 31 ? 5 : 1;
+    const lastSeenAt = i === 31 ? now : now - 8 * 24 * 3600 * 1000;
     s.impressions[`qq:${1000 + i}`] = { uid: String(1000 + i), traits: ['x'], interactionCount, lastSeenAt };
   }
   capImpressions(s, now);
-  assert.equal(Object.keys(s.impressions).length, 50);
-  assert.ok(s.impressions['qq:1051']); // 互动5次的保留
+  assert.equal(Object.keys(s.impressions).length, 30);
+  assert.ok(s.impressions['qq:1031']); // 互动5次的保留
 });
 
 check('日记 saveDiary + recentDiary', () => {
@@ -180,63 +181,65 @@ check('impressionScore：越近越高、越多越高、占位打对折', () => {
   assert.ok(impressionScore({ traits: ['爱聊'], interactionCount: 5 }, NOW) < impressionScore({ traits: ['爱聊'], interactionCount: 5, lastSeenAt: NOW - 90 * DAY }, NOW));
 });
 
-check('capImpressions：真实印象池内，低互动 + 久远的先出局', () => {
+check('capImpressions：核心老友不被短期潜水挤掉，活跃池内低互动久远先出局', () => {
   const before = currentLimits().impressionCap;
   try {
-    configureLimits({ impressionCap: 10 });
+    configureLimits({ impressionCap: 50 }); // 核心池 20 + 活跃池 30
     const s = createState();
+    // 10 个核心老友：互动 200 但 180 天没露面（远超潜水阈值）
     for (let i = 0; i < 10; i++) {
-      s.impressions[`qq:1000${i}`] = { uid: `1000${i}`, name: `常客${i}`, traits: ['天天冒泡'], interactionCount: 200, lastSeenAt: NOW - DAY };
+      s.impressions[`qq:1000${i}`] = { uid: `1000${i}`, name: `老友${i}`, traits: ['天天冒泡'], interactionCount: 200, lastSeenAt: NOW - 180 * DAY };
     }
-    // 低频老号：只来 3 次、两个月没露面
-    s.impressions['qq:20001'] = { uid: '20001', name: '低频老号', traits: ['偶尔冒泡'], interactionCount: 3, lastSeenAt: NOW - 60 * DAY };
+    // 活跃池塞 30 个近期活跃的新人（互动 3、最近 1 天），正好占满活跃池
+    for (let i = 0; i < 30; i++) {
+      s.impressions[`qq:2000${i}`] = { uid: `2000${i}`, name: `新人${i}`, traits: ['偶尔冒泡'], interactionCount: 3, lastSeenAt: NOW - DAY };
+    }
+    // 再来一个低频老号：互动 3、60 天没来 → 该在活跃池里被挤掉
+    s.impressions['qq:30001'] = { uid: '30001', name: '低频老号', traits: ['偶尔冒泡'], interactionCount: 3, lastSeenAt: NOW - 60 * DAY };
     const dropped = capImpressions(s, NOW);
-    assert.equal(dropped, 1);
-    assert.ok(!s.impressions['qq:20001'], '低频久远的必须走');
-    assert.equal(Object.keys(s.impressions).length, 10);
-    assert.ok(s.impressions['qq:10000'], '常客一个都不能误杀');
+    assert.equal(dropped, 1, '活跃池超 1 条，裁掉分最低的');
+    assert.ok(!s.impressions['qq:30001'], '低频久远的活跃池成员先走');
+    // 10 个核心老友一个都不能动（哪怕 180 天没露面）
+    for (let i = 0; i < 10; i++) assert.ok(s.impressions[`qq:1000${i}`], `老友 ${i} 不能被挤掉`);
+  } finally { configureLimits({ impressionCap: before }); }
+});
+
+check('capImpressions：核心池超 20 时按互动+回忆末位淘汰，不看时间', () => {
+  const before = currentLimits().impressionCap;
+  try {
+    configureLimits({ impressionCap: 50 }); // 核心池 20
+    const s = createState();
+    // 21 个核心老友（互动 ≥30）：互动 200 的一批 + 互动 50 的末位
+    for (let i = 0; i < 20; i++) {
+      s.impressions[`qq:1000${i}`] = { uid: `1000${i}`, name: `老友${i}`, traits: ['x'], interactionCount: 200, lastSeenAt: NOW - 180 * DAY };
+    }
+    // 第 21 个：互动 50、最近才来（时间最新）但互动最低 → 核心池末位，被裁
+    s.impressions['qq:30001'] = { uid: '30001', name: '互动最低', traits: ['x'], interactionCount: 50, lastSeenAt: NOW - DAY };
+    const dropped = capImpressions(s, NOW);
+    assert.equal(dropped, 1, '核心池超 1 条');
+    assert.ok(!s.impressions['qq:30001'], '核心池按互动量末位淘汰，即使它最近才来');
+    assert.equal(Object.keys(s.impressions).length, 20);
   } finally { configureLimits({ impressionCap: before }); }
 });
 
 check('capImpressions：占位不占真实名额，空壳挤不掉群友', () => {
   const before = currentLimits().impressionCap;
   try {
-    configureLimits({ impressionCap: 10 }); // 占位上限同源 = max(10, 4) = 10
+    configureLimits({ impressionCap: 50 }); // 占位上限 = max(10, 20) = 20
     const s = createState();
+    // 10 个核心老友
     for (let i = 0; i < 10; i++) {
-      s.impressions[`qq:5000${i}`] = { uid: `5000${i}`, name: `常客${i}`, traits: ['天天冒泡'], interactionCount: 120, lastSeenAt: NOW - DAY };
+      s.impressions[`qq:5000${i}`] = { uid: `5000${i}`, name: `老友${i}`, traits: ['天天冒泡'], interactionCount: 120, lastSeenAt: NOW - DAY };
     }
-    // 11 个空壳：全在占位池，占位上限 10 → 只淘汰分数最低那个
-    for (let i = 0; i < 11; i++) {
-      s.impressions[`qq:6000${i}`] = { uid: `6000${i}`, name: `空壳${i}`, traits: ['新面孔，待观察'], interactionCount: 2 + i, lastSeenAt: NOW - (11 - i) * DAY };
+    // 21 个空壳：全在占位池，占位上限 20 → 淘汰分数最低那个
+    for (let i = 0; i < 21; i++) {
+      s.impressions[`qq:6000${i}`] = { uid: `6000${i}`, name: `空壳${i}`, traits: ['新面孔，待观察'], interactionCount: 2 + i, lastSeenAt: NOW - (21 - i) * DAY };
     }
     const dropped = capImpressions(s, NOW);
     assert.equal(dropped, 1, '只该在占位池里淘汰 1 个');
     assert.ok(!s.impressions['qq:60000'], '占位池里分最低的先走（互动 2、最久没来）');
-    assert.equal(Object.keys(s.impressions).filter((k) => k.startsWith('qq:5')).length, 10, '10 个真实印象一个不动');
-    assert.equal(Object.keys(s.impressions).filter((k) => k.startsWith('qq:6')).length, 10, '占位裁到 10');
-  } finally { configureLimits({ impressionCap: before }); }
-});
-
-check('capImpressions：真实池满时，新来的低频老号让位而不是空壳', () => {
-  const before = currentLimits().impressionCap;
-  try {
-    configureLimits({ impressionCap: 10 });
-    const s = createState();
-    for (let i = 0; i < 7; i++) {
-      s.impressions[`qq:4000${i}`] = { uid: `4000${i}`, name: `常客${i}`, traits: ['天天冒泡'], interactionCount: 150, lastSeenAt: NOW - DAY };
-    }
-    // 空壳 80 次（分数 ~40）vs 三条低频久远的真实印象（分数 <2）
-    s.impressions['qq:20002'] = { uid: '20002', name: '空壳常客', traits: ['新面孔，待观察'], interactionCount: 80, lastSeenAt: NOW - DAY };
-    const lows = [[1, 90], [2, 60], [3, 45], [5, 30]];
-    lows.forEach(([cnt, days], i) => {
-      s.impressions[`qq:2001${i}`] = { uid: `2001${i}`, name: `低频${i}`, traits: ['聊过一次'], interactionCount: cnt, lastSeenAt: NOW - days * DAY };
-    });
-    const dropped = capImpressions(s, NOW);
-    assert.equal(dropped, 1, '真实池 11 条裁到 10');
-    assert.ok(!s.impressions['qq:20010'], '90 天没来的先走');
-    assert.ok(s.impressions['qq:20002'], '空壳在另一个池子，半点没被牵连');
-    assert.ok(s.impressions['qq:20011'], '60 天没来的这次还在（只超 1 条）');
+    assert.equal(Object.keys(s.impressions).filter((k) => k.startsWith('qq:5')).length, 10, '10 个真实老友一个不动');
+    assert.equal(Object.keys(s.impressions).filter((k) => k.startsWith('qq:6')).length, 20, '占位裁到 20');
   } finally { configureLimits({ impressionCap: before }); }
 });
 

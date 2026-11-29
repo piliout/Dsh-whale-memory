@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   openArchive, appendMessage, compactArchive, searchArchive,
   recallTextOf, isRecallCue, detectDayOffset, extractKeywords,
+  boostMessage, bumpEdge, spreadActivate,
 } from '../lib/archive.js';
 
 let pass = 0, fail = 0;
@@ -44,19 +45,19 @@ check('整句查询能拆出关键词命中（dsh 实测的打不响问题）', 
   db.close();
 });
 
-check('skipRecent 排除刚说的话', () => {
+check('excludeId 精确剔除刚说的话（不再靠 SKIP_RECENT 粗放截断）', () => {
   const db = openArchive(path.join(tmp, 'a1c'));
   const now = Date.now();
-  // 更早的热干面（60min 前）+ 50 条 filler + 刚说的热干面（1min 前，应被 skipRecent 排除）
+  // 更早的热干面（60min 前）+ 50 条 filler + 刚说的热干面（1min 前）
   appendMessage(db, { key: 'group:123456', t: now - 60 * 60000, self: 0, sender: '甲', text: '上次说的热干面那家店很好吃' });
   for (let i = 1; i <= 50; i++) {
     appendMessage(db, { key: 'group:123456', t: now - 60 * 60000 + i * 60000, self: 0, sender: '乙', text: '随便聊聊第' + i + '句' });
   }
-  appendMessage(db, { key: 'group:123456', t: now - 60000, self: 0, sender: '甲', text: '刚说的热干面' });
-  // 用整句查询（FTS phrase 打不响 → 走打分兜底，skipRecent 排除刚说的）
-  const hits = searchArchive(db, 'group:123456', '上次我们去吃热干面', 5);
+  const justSaidId = appendMessage(db, { key: 'group:123456', t: now - 60000, self: 0, sender: '甲', text: '刚说的热干面' });
+  // 传 excludeId 精确剔除刚说的这条；结果里不该出现它，但更早的热干面仍在
+  const hits = searchArchive(db, 'group:123456', '热干面', 5, justSaidId);
   assert.ok(hits.length >= 1);
-  assert.ok(!hits.some((h) => h.t === now - 60000)); // 不包含 1 分钟前刚说的
+  assert.ok(!hits.some((h) => Number(h.id) === justSaidId), '不包含刚说的这条');
   db.close();
 });
 
@@ -143,6 +144,70 @@ check('常见 2 字词不再条条都中（短查询要有区分度）', () => {
   appendMessage(db, { key: 'group:123456', t: now - 70 * 60000, self: 0, sender: '甲', text: '昨天喝了蛋酒' });
   assert.equal(searchArchive(db, 'group:123456', '我们', 3).length, 0, '「我们」几乎条条都有，不该算回忆命中');
   assert.equal(searchArchive(db, 'group:123456', '蛋酒', 3).length, 1, '生僻词仍要能搜到');
+  db.close();
+});
+
+check('extractKeywords 保留 3~4 字完整词组（供 trigram 压缩后检索）', () => {
+  const kw = extractKeywords('去武汉吃热干面宵夜那家老板人很好', 6);
+  // 应合并出「热干面」这类 3 字完整词，而不是只剩「热干」「干面」孤立 2-gram
+  assert.ok(kw.length >= 1);
+  assert.ok(kw.some((k) => k.includes('热干面') || k.includes('热干')), `应含热干面相关词组，实际：${kw.join(' ')}`);
+});
+
+check('recallTextOf 四段：极近期 240 / 2-30 天 90 / 30-90 天 18 / 压缩留关键词', () => {
+  const now = Date.now();
+  const recent = recallTextOf({ text: 'X'.repeat(300), t: now - 1 * 3600 * 1000 }, now); // 1 小时前
+  assert.equal(recent.length, 240, '0-48h 返回 240 字');
+  const full = recallTextOf({ text: 'A'.repeat(200), t: now - 10 * 24 * 3600 * 1000 }, now);
+  assert.equal(full.length, 90, '2-30 天返回 90 字');
+  const faded = recallTextOf({ text: 'B'.repeat(200), t: now - 50 * 24 * 3600 * 1000 }, now);
+  assert.ok(faded.includes('记不清细节'), '30-90 天打折');
+  const compacted = recallTextOf({ compacted: 1, keywords: '狼山 支云塔' }, now);
+  assert.ok(compacted.includes('狼山'), '压缩后只留关键词');
+});
+
+check('isRecallCue 纳入 aliases（外号也能触发）', () => {
+  assert.ok(isRecallCue('老王最近忙啥', [{ name: '王建国', aliases: ['老王', '老王头'] }]), '外号触发');
+  assert.ok(isRecallCue('布奇酱在吗', [{ name: '小布', aliases: ['布奇酱'] }]), '昵称别名触发');
+  assert.ok(!isRecallCue('今天天气不错', [{ name: '王建国', aliases: ['老王'] }]), '没提名字不触发');
+});
+
+check('pinned=1 的消息不参与 90 天压缩', () => {
+  const db = openArchive(path.join(tmp, 'a5'));
+  const now = Date.now();
+  appendMessage(db, { key: 'private:10001', t: now - 100 * 24 * 3600 * 1000, self: 0, sender: '他', text: '这是一个必须记住的名场面' });
+  const pid = appendMessage(db, { key: 'private:10001', t: now - 100 * 24 * 3600 * 1000, self: 0, sender: '他', text: '这是被标星保护的重要原话', pinned: 1 });
+  compactArchive(db, now);
+  const normal = db.prepare('SELECT text, compacted FROM msg WHERE id != ?').get(pid);
+  const pinned = db.prepare('SELECT text, compacted FROM msg WHERE id = ?').get(pid);
+  assert.equal(normal.text, '', '普通消息正文已清空');
+  assert.equal(normal.compacted, 1);
+  assert.ok(pinned.text.length > 0, 'pinned 消息原文保留');
+  assert.equal(pinned.compacted, 0);
+  db.close();
+});
+
+check('boostMessage 加分并置顶保护', () => {
+  const db = openArchive(path.join(tmp, 'a6'));
+  const id = appendMessage(db, { key: 'group:123456', t: Date.now(), self: 0, sender: '甲', text: '重要的话' });
+  boostMessage(db, id, { delta: 3, pinned: true });
+  const row = db.prepare('SELECT salience, pinned FROM msg WHERE id = ?').get(id);
+  assert.equal(row.salience, 3);
+  assert.equal(row.pinned, 1);
+  db.close();
+});
+
+check('mem_edge 边表读写 + 两跳扩散激活', () => {
+  const db = openArchive(path.join(tmp, 'a7'));
+  bumpEdge(db, 'qq:111', 'qq:222', 'co_occur', 0.5);
+  bumpEdge(db, 'qq:111', 'qq:222', 'co_occur', 0.5);
+  bumpEdge(db, 'qq:222', 'lesson:abc', 'belongs', 2);
+  const r = spreadActivate(db, ['qq:111'], { topK: 2, now: Date.now() });
+  assert.ok(r.length >= 1, '从 qq:111 能扩散出邻居');
+  assert.equal(r[0].node, 'qq:222', '最强邻居是 qq:222');
+  // 从 qq:222 两跳能到 lesson:abc
+  const r2 = spreadActivate(db, ['qq:222'], { topK: 2, now: Date.now() });
+  assert.ok(r2.some((x) => x.node === 'lesson:abc'), '能扩散到关联教训');
   db.close();
 });
 
