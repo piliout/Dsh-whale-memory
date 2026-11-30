@@ -27,7 +27,7 @@ import {
   loadState, saveState,
   appendMemory, removeMemory, saveDiary, recentDiary,
   formatMemorySnapshot, validChatKey, isPrivateKey, configureLimits, capImpressions, pruneStubs,
-  isStubImpression, impressionStubCap, isCoreImpression,
+  isStubImpression, impressionStubCap,
   mirrorDiaryFile, mirrorDiaryFiles,
 } from './lib/memory.js';
 import {
