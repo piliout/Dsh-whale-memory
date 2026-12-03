@@ -676,6 +676,15 @@ export default {
         const text = String(ev.text || '');
         const now = Date.now();
 
+        // 线6：主动轮注入「待办约定」线索（复用 pacing 主动轮调度，无需额外定时器；不受 injectMode 影响）
+        if (ev.wake?.kind === 'proactive' || ev.wake?.kind === 'continuation') {
+          const dues = state.lessons.filter((l) => l.dueDate);
+          if (dues.length) {
+            ev.hint.push('【待办约定｜你答应过的事，可主动提起进度或关心】\n'
+              + dues.slice(-5).map((l) => `- ${l.text}（${l.dueDate}）`).join('\n'));
+          }
+        }
+
         // 自动回忆：触发词 / 印象人名（含外号）→ 检索旧话 + 两跳扩散联想 → recallHint
         let recall = '';
         if (db && c.recallEnabled !== false) {
@@ -816,6 +825,7 @@ export default {
         uid: { type: 'string', description: '仅 impression 需要：对方的 QQ 号' },
         name: { type: 'string', description: '仅 impression：对方当前昵称' },
         ttlMs: { type: 'string', description: '仅 thought：多久后过期（毫秒），默认 24 小时' },
+        dueDate: { type: 'string', description: '仅 lesson：约定的到期日 YYYY-MM-DD（可空）' },
         target: { type: 'string', description: '会话目标 group:群号 / private:QQ号；不填默认本轮会话' },
       },
       execute(args = {}) {
@@ -828,7 +838,7 @@ export default {
           category: String(args.category || ''),
           chatKey,
           content: args.content,
-          extra: { uid: args.uid, name: args.name, ttlMs: Number(args.ttlMs) || undefined },
+          extra: { uid: args.uid, name: args.name, ttlMs: Number(args.ttlMs) || undefined, dueDate: args.dueDate },
         }, Date.now());
         if (r.ok) {
           persist();
