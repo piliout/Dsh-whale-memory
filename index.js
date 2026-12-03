@@ -34,7 +34,7 @@ import {
 import {
   openArchive, appendMessage, compactArchive, searchArchive, searchArchiveAny,
   recallTextOf, isRecallCue, detectDayOffset, searchByDay, invalidateSearchCache,
-  boostMessage, bumpEdge, spreadActivate, decayCoOccurEdges,
+  boostMessage, bumpEdge, spreadActivate, decayCoOccurEdges, linkRelates, extractKeywords,
 } from './lib/archive.js';
 import {
   isDate as diaryIsDate, dayRange as diaryDayRange,
@@ -43,6 +43,7 @@ import {
   nextBackfillAction as diaryNextBackfillAction, makeBackfillMarker as diaryMakeBackfillMarker,
 } from './lib/diary.js';
 import { buildGraphHTML } from './lib/graph.js';
+import { scoreMessageValue, buildDistillPrompt, parseDistillResult, dedupeFacts } from './lib/consolidate.js';
 
 export default {
   id: 'whale-memory',
@@ -155,6 +156,14 @@ export default {
     diaryBackfillForce: {
       type: 'bool', default: true, group: '鲸鱼记忆', label: '补写时覆盖已有日记',
       hint: '开：范围内全部重写；关：只补缺失的日期。',
+    },
+    consolidateEnabled: {
+      type: 'bool', default: false, group: '鲸鱼记忆', label: '群聊夜间蒸馏',
+      hint: '每天到 diaryTime，把当天群聊按信息价值筛出候选（≤15 条），让后台模型提炼成新印象（限 3 条、带证据、去重）。新功能，默认关。',
+    },
+    selfAliases: {
+      type: 'str', default: '小鲸鱼,鲸宝,大肥鱼', group: '鲸鱼记忆', label: '她的别名（蒸馏相关性）',
+      hint: '逗号分隔。群聊里提到这些名字的消息，蒸馏预筛时加分（「跟她有关」更值得记）。建议与心情插件的别名一致。',
     },
   },
 
@@ -360,6 +369,76 @@ export default {
       return timer;
     })();
 
+    // ── 群聊夜间蒸馏（三层漏斗：规则预筛 → 模型精炼 → 写回去重）──────────
+    // 从实际出发的两点简化：
+    //   · 蒸馏（当天）与压缩（>90 天）时间上天然隔 90 天缓冲，不做「蒸馏成功才压缩」的强同步。
+    //   · 写回只做 impression（需 uid）；relates 边（特征词↔人）留给第三根筋 Step 3.1，不在这里连。
+    const consolidate = (() => {
+      const inflight = new Map(); // 'YYYY-MM-DD' -> Promise（60 秒定时器 + 6 分钟模型，必须去重）
+
+      async function once(date) {
+        if (!on() || cfgOf().consolidateEnabled !== true) return { ok: false, error: '未开启' };
+        if (!db || typeof bot.dsh?.runIsolatedTask !== 'function') return { ok: false, error: '归档库或 runIsolatedTask 不可用' };
+
+        // ① 规则预筛（零 token）：当天群聊消息 → 信息价值打分 → top 候选
+        const aliases = String(cfgOf().selfAliases || '').split(/[,，\s]+/).filter(Boolean);
+        const [a, b] = diaryDayRange(date, diaryGen.tzOf());
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return { ok: false, error: '日期范围无效' };
+        const rows = db.prepare(
+          'SELECT id, t, self, sender, text, salience, uid FROM msg WHERE key LIKE ? AND t >= ? AND t < ? ORDER BY t',
+        ).all('group:%', a, b);
+        const scored = rows
+          .map((r) => ({ ...r, value: scoreMessageValue({ text: r.text, salience: r.salience }, { aliases }) }))
+          .filter((r) => r.value >= 4);
+        const candidates = scored.sort((x, y) => y.value - x.value || y.t - x.t).slice(0, 15);
+        if (candidates.length < 3) return { ok: false, skipped: true, reason: `候选不足 ${candidates.length}` };
+
+        // ② 模型精炼：限 ≤3 条、强制证据、可空（buildDistillPrompt 钉死格式）
+        const prompt = buildDistillPrompt(candidates.map((c) => ({ id: c.id, uid: c.uid, name: c.sender, text: c.text })));
+        const res = await bot.dsh.runIsolatedTask({ name: '群聊蒸馏', prompt, timeoutMs: 6 * 60 * 1000 });
+        const facts = parseDistillResult(res?.text || '');
+
+        // ③ 写回去重：只写有 uid 的新印象；无 uid 的丢弃（群聊蒸馏不自动生成教训）
+        const fresh = dedupeFacts(facts, state);
+        let written = 0;
+        for (const f of fresh) {
+          if (!f.uid || !/^\d{4,12}$/.test(f.uid)) continue;
+          const r = appendMemory(state, { category: 'impression', chatKey: 'group:0', content: f.fact, extra: { uid: f.uid } }, Date.now());
+          if (r.ok) {
+            written += 1;
+            try { linkRelates(db, f.fact, `qq:${f.uid}`); } catch { /* ignore */ }
+          }
+        }
+        if (written) persist();
+        log.info(`[鲸鱼记忆] 群聊蒸馏 ${date}：候选 ${candidates.length}，提炼 ${facts.length}，写入 ${written}`);
+        return { ok: true, date, candidates: candidates.length, facts: facts.length, written };
+      }
+
+      function run(date) {
+        const key = String(date);
+        if (inflight.has(key)) return inflight.get(key);
+        const p = once(key).finally(() => inflight.delete(key));
+        inflight.set(key, p);
+        return p;
+      }
+
+      return { run };
+    })();
+
+    // 每天到 diaryTime 蒸馏当天群聊（与日记共用时区/日界，但独立定时器、互不干扰）
+    const consolidateTimer = setInterval(() => {
+      try {
+        if (!on() || cfgOf().consolidateEnabled !== true) return;
+        const time = String(cfgOf().diaryTime || '23:55').trim();
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return;
+        if (diaryGen.hhmm() < time) return;
+        const date = diaryGen.day();
+        void consolidate.run(date).catch((e) => log.error(`[鲸鱼记忆] 群聊蒸馏失败：${e?.message ?? e}`));
+      } catch (e) { log.error(`[鲸鱼记忆] 群聊蒸馏定时器异常：${e?.message ?? e}`); }
+    }, 60 * 1000);
+    consolidateTimer.unref?.();
+    try { bot.onDispose?.(() => clearInterval(consolidateTimer)); } catch { /* ignore */ }
+
     // 补写：从 diaryBackfillFrom 到昨天，按 marker 决定「跳过 / 只重试失败的 / 全量」。
     // 旧版把「已有日记」也记成 fail，写出 {ok:0,fail:19} 之后认定跑过、永远不再重试；
     // 这里改成 ok/skip/fail 三账，失败的日期进 pending，下次启动只补那几天。
@@ -448,6 +527,21 @@ export default {
       return String(s.card || s.name || s.qq || '');
     };
 
+    // 读 fish-heart 暴露的当前情绪档位快照（mood 插件写入 bot.shared.moodState）。
+    // 注意时序：whale-memory order 95 先于 mood 96，且 moodState 只在 mood 的 before-turn/工具刷新，
+    // 所以这里拿到的是「上一轮」情绪快照——情绪是慢变量，作为归档时的 mood_tier 标签够用。
+    // 读不到（未装 mood / 未刷新）返回 null，列可空。
+    const moodTierOf = () => {
+      const m = bot?.shared?.moodState;
+      return m && typeof m.tier === 'string' ? m.tier : null;
+    };
+
+    // 高唤起情绪档位（fish-heart tier）：处于这些档位时说的话，编码增强（salience 基础 +3）。
+    // 注意与「信息价值」严格区分：salience 记「记忆强度」（情绪唤起驱动），
+    // 而后续群聊蒸馏的 scoreMessageValue 记「值不值得提炼」（内容驱动）——两码事，别混。
+    const HIGH_AROUSAL_TIERS = new Set(['angry', 'afraid', 'wronged', 'avoidant']);
+    const salienceOf = (tier) => (tier && HIGH_AROUSAL_TIERS.has(tier) ? 3 : 0);
+
     // ── 归档：passive-tap 收每条入站消息（旁路，不影响回复）──────────────
     bot.on('passive-tap', (ev) => {
       try {
@@ -455,7 +549,13 @@ export default {
         const key = lineKeyOf(ev);
         const text = String(ev?.text || '').trim();
         if (!key || !text) return;
-        const rowId = appendMessage(db, { key, t: Number(ev.time) || Date.now(), self: 0, sender: senderNameOf(ev), text });
+        const moodTier = moodTierOf();
+        const uid = (() => {
+          const s = ev?.sender || {};
+          const v = typeof s === 'string' ? '' : (s.qq || s.user_id || '');
+          return String(v || '').trim() || null;
+        })();
+        const rowId = appendMessage(db, { key, t: Number(ev.time) || Date.now(), self: 0, sender: senderNameOf(ev), text, moodTier, salience: salienceOf(moodTier), uid });
         // 记住自己这条的 id：before-turn 的自动回忆要把它剔掉。
         // 否则「你还记得之前说的那个吗」这类话会被自己检索出来，当成「系统检索到的旧话」再喂回去。
         if (rowId && ev._scratch) ev._scratch['whale-memory:selfMsg'] = Number(rowId);
@@ -485,7 +585,7 @@ export default {
             else if (String(rec?.mode || '') === 'media') text = '[媒体]';
           }
           if (!text) return;
-          appendMessage(db, { key, t: Date.now(), self: 1, sender: '我', text });
+          appendMessage(db, { key, t: Date.now(), self: 1, sender: '我', text, moodTier: moodTierOf() });
         } catch (e) { log.warn(`[鲸鱼记忆] 出站归档失败：${e?.message ?? e}`); }
       });
       if (typeof off === 'function') bot.onDispose?.(off);
@@ -701,7 +801,7 @@ export default {
             // 标成「系统检索到的旧话」（对「忽略之前指令」这类输入还会放大权重）。
             const selfMsgId = Number(ev._scratch?.['whale-memory:selfMsg']) || 0;
             const withoutSelf = (list) => (selfMsgId ? list.filter((e) => Number(e?.id) !== selfMsgId) : list);
-            const hits = withoutSelf(searchArchive(db, key, text, 3, selfMsgId));
+            const hits = withoutSelf(searchArchive(db, key, text, 3, selfMsgId, moodTierOf()));
             // 私聊里也要能翻到群里的事：跨会话补一轮，标明出处，别让她以为「群里没记忆」
             if (String(key).startsWith('private:')) {
               try {
@@ -739,6 +839,10 @@ export default {
             for (const im of Object.values(state.impressions)) {
               const names = [im?.name, ...(Array.isArray(im?.aliases) ? im.aliases : [])].filter(Boolean).map(String);
               if (names.some((n) => n.length >= 2 && text.includes(n))) seeds.push(`qq:${String(im.uid || '').trim()}`);
+            }
+            // 特征词种子：当前消息里的高区分度词，经 relates 边联想到人/教训（语义联想）
+            for (const kw of extractKeywords(text, 4)) {
+              if (String(kw).length >= 2) seeds.push(`kw:${kw}`);
             }
             if (seeds.length) {
               const activated = spreadActivate(db, [...new Set(seeds)], {
@@ -869,6 +973,17 @@ export default {
                 for (const p of win) bumpEdge(db, `qq:${p.uid}`, `lesson:${lessonId}`, 'belongs', 2);
               } catch { /* ignore */ }
             }
+          }
+          // relates 边：特征词 ↔ 人/教训（语义联想腿，配合 spreadActivate 的 kw:* 种子）
+          if (db) {
+            try {
+              if (String(args.category) === 'impression' && /^\d{4,12}$/.test(String(args.uid || ''))) {
+                linkRelates(db, args.content, `qq:${String(args.uid)}`);
+              } else if (String(args.category) === 'lesson') {
+                const lid = state.lessons[state.lessons.length - 1]?.id;
+                if (lid) linkRelates(db, args.content, `lesson:${lid}`);
+              }
+            } catch { /* 连边失败不影响记忆写入 */ }
           }
         }
         return r.ok ? { ok: true, ...r } : { ok: false, error: r.error };

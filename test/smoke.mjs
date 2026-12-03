@@ -52,6 +52,15 @@ check('appendMemory 印象（全局 + 按QQ归档）', () => {
   assert.equal(s.impressions['qq:123456'].interactionCount, 2);
 });
 
+check('appendMemory 印象完全重复去重（同样的 trait 不重复加）', () => {
+  const s = createState();
+  appendMemory(s, { category: 'impression', chatKey: 'group:123456', content: '爱发图', extra: { uid: '123456' } }, 1000);
+  appendMemory(s, { category: 'impression', chatKey: 'group:123456', content: '爱发图', extra: { uid: '123456' } }, 2000);
+  appendMemory(s, { category: 'impression', chatKey: 'group:123456', content: '嘴很皮', extra: { uid: '123456' } }, 3000);
+  assert.equal(s.impressions['qq:123456'].traits.length, 2, '重复的「爱发图」只算 1 条');
+  assert.equal(s.impressions['qq:123456'].interactionCount, 3, '互动次数仍累计');
+});
+
 check('appendMemory 教训（跨群）', () => {
   const s = createState();
   appendMemory(s, { category: 'lesson', chatKey: 'group:10001', content: '别学坏' });

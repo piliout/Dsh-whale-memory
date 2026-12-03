@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   openArchive, appendMessage, compactArchive, searchArchive,
   recallTextOf, isRecallCue, detectDayOffset, extractKeywords,
-  boostMessage, bumpEdge, spreadActivate,
+  boostMessage, bumpEdge, spreadActivate, linkRelates,
 } from '../lib/archive.js';
 
 let pass = 0, fail = 0;
@@ -197,6 +197,81 @@ check('boostMessage 加分并置顶保护', () => {
   db.close();
 });
 
+check('recallTextOf salience 分级：深刻记忆 30-90 天保留更完整', () => {
+  const now = Date.now();
+  const deep = recallTextOf({ text: 'D'.repeat(200), t: now - 50 * 24 * 3600 * 1000, salience: 7 }, now);
+  assert.equal(deep.length, 60, 'salience≥5 的 30-90 天记忆返回 60 字');
+  const normal = recallTextOf({ text: 'N'.repeat(200), t: now - 50 * 24 * 3600 * 1000, salience: 2 }, now);
+  assert.ok(normal.includes('记不清细节'), 'salience<5 仍打折');
+});
+
+check('salience 高的消息在兜底召回里排前面', () => {
+  const db = openArchive(path.join(tmp, 'a8'));
+  const now = Date.now();
+  const fillers = ['今天天气不错', '中午吃饭了吗', '下午开会', '晚上跑步', '周末在家',
+    '看了电影', '买了书', '地铁很挤', '煮了面', '散步去了'];
+  for (let i = 0; i < 10; i++) {
+    appendMessage(db, { key: 'group:123456', t: now - (30 + i) * 60000, self: 0, sender: '乙', text: fillers[i] });
+  }
+  appendMessage(db, { key: 'group:123456', t: now - 20 * 60000, self: 0, sender: '甲', text: '今天加班到很晚' });
+  appendMessage(db, { key: 'group:123456', t: now - 10 * 60000, self: 0, sender: '乙', text: '昨天也加班了', salience: 9 });
+  const hits = searchArchive(db, 'group:123456', '加班', 5);
+  assert.ok(hits.length >= 2, '加班应命中至少 2 条');
+  assert.equal(hits[0].sender, '乙', 'salience 高的排前面');
+  db.close();
+});
+
+check('mood_tier 列：归档时记录情绪档位，缺省为 NULL', () => {
+  const db = openArchive(path.join(tmp, 'a9'));
+  const id1 = appendMessage(db, { key: 'group:123456', t: Date.now(), self: 0, sender: '甲', text: '普通消息' });
+  const id2 = appendMessage(db, { key: 'group:123456', t: Date.now(), self: 0, sender: '甲', text: '高唤起消息', moodTier: 'angry' });
+  const r1 = db.prepare('SELECT mood_tier FROM msg WHERE id = ?').get(id1);
+  const r2 = db.prepare('SELECT mood_tier FROM msg WHERE id = ?').get(id2);
+  assert.equal(r1.mood_tier, null, '缺省为 NULL');
+  assert.equal(r2.mood_tier, 'angry', '传入的档位正确记录');
+  db.close();
+});
+
+check('uid 列：归档时记录发言者 QQ 号，缺省为 NULL', () => {
+  const db = openArchive(path.join(tmp, 'a11'));
+  const id1 = appendMessage(db, { key: 'group:123456', t: Date.now(), self: 0, sender: '甲', text: '没带 uid 的消息' });
+  const id2 = appendMessage(db, { key: 'group:123456', t: Date.now(), self: 0, sender: '甲', text: '带 uid 的消息', uid: '10001' });
+  const r1 = db.prepare('SELECT uid FROM msg WHERE id = ?').get(id1);
+  const r2 = db.prepare('SELECT uid FROM msg WHERE id = ?').get(id2);
+  assert.equal(r1.uid, null, '缺省为 NULL');
+  assert.equal(r2.uid, '10001', '传入的 uid 正确记录');
+  db.close();
+});
+
+check('状态依赖回忆：mood_tier 匹配的历史话排前', () => {
+  const db = openArchive(path.join(tmp, 'a10'));
+  const now = Date.now();
+  appendMessage(db, { key: 'group:123456', t: now - 2 * 3600 * 1000, self: 0, sender: '甲', text: '那天一起去爬山看日出', moodTier: 'angry' });
+  appendMessage(db, { key: 'group:123456', t: now - 1 * 3600 * 1000, self: 0, sender: '乙', text: '那天一起去湖边散步', moodTier: 'daily' });
+  const withAngry = searchArchive(db, 'group:123456', '一起去', 5, 0, 'angry');
+  assert.equal(withAngry.length, 2);
+  assert.equal(withAngry[0].mood_tier, 'angry', '传 angry 时 angry 那条排前');
+  const withDaily = searchArchive(db, 'group:123456', '一起去', 5, 0, 'daily');
+  assert.equal(withDaily[0].mood_tier, 'daily', '传 daily 时 daily 那条排前');
+  db.close();
+});
+
+check('状态依赖回忆不污染缓存（无 moodTier 调用仍返回时间序）', () => {
+  const db = openArchive(path.join(tmp, 'a12'));
+  const now = Date.now();
+  const fillers = ['今天天气不错', '中午吃饭了吗', '下午开会', '晚上跑步', '周末在家', '看了电影', '买了书', '地铁很挤'];
+  for (let i = 0; i < 8; i++) {
+    appendMessage(db, { key: 'group:123456', t: now - (40 + i) * 60000, self: 0, sender: '乙', text: fillers[i] });
+  }
+  appendMessage(db, { key: 'group:123456', t: now - 30 * 60000, self: 0, sender: '甲', text: '那天加班到很晚', moodTier: 'angry' });
+  appendMessage(db, { key: 'group:123456', t: now - 10 * 60000, self: 0, sender: '乙', text: '今天又加班了', moodTier: 'daily' });
+  // 先带 angry 查（触发情绪重排），再不带 moodTier 查——后者应回到原始时间序（新的 daily 在前）
+  searchArchive(db, 'group:123456', '加班', 5, 0, 'angry');
+  const plain = searchArchive(db, 'group:123456', '加班', 5);
+  assert.equal(plain[0].mood_tier, 'daily', '无 moodTier 时按时间序，新的(daily)在前');
+  db.close();
+});
+
 check('mem_edge 边表读写 + 两跳扩散激活', () => {
   const db = openArchive(path.join(tmp, 'a7'));
   bumpEdge(db, 'qq:111', 'qq:222', 'co_occur', 0.5);
@@ -208,6 +283,46 @@ check('mem_edge 边表读写 + 两跳扩散激活', () => {
   // 从 qq:222 两跳能到 lesson:abc
   const r2 = spreadActivate(db, ['qq:222'], { topK: 2, now: Date.now() });
   assert.ok(r2.some((x) => x.node === 'lesson:abc'), '能扩散到关联教训');
+  db.close();
+});
+
+check('linkRelates：连 relates 边，从特征词能联想到人', () => {
+  const db = openArchive(path.join(tmp, 'a13'));
+  const n = linkRelates(db, '布奇酱喜欢喝蛋酒', 'qq:10001');
+  assert.ok(n >= 2, '至少连 2 条 relates 边');
+  const edges = db.prepare("SELECT src, dst FROM mem_edge WHERE kind = 'relates'").all();
+  assert.ok(edges.length >= 2, 'relates 边存在');
+  // 从任意一个特征词节点出发，能联想到 qq:10001
+  const kwEdge = edges.find((e) => String(e.src).startsWith('kw:') || String(e.dst).startsWith('kw:'));
+  assert.ok(kwEdge, '存在特征词边');
+  const seed = String(kwEdge.src).startsWith('kw:') ? kwEdge.src : kwEdge.dst;
+  const r = spreadActivate(db, [seed], { topK: 3, now: Date.now() });
+  assert.ok(r.some((x) => x.node === 'qq:10001'), '特征词联想到人');
+  db.close();
+});
+
+check('分级遗忘：salience 越高保留越久（100 天前）', () => {
+  const db = openArchive(path.join(tmp, 'a14'));
+  const now = Date.now();
+  const t100 = now - 100 * 24 * 3600 * 1000;
+  const id0 = appendMessage(db, { key: 'private:10001', t: t100, self: 0, sender: '甲', text: '普通消息原文', salience: 0 });
+  const id3 = appendMessage(db, { key: 'private:10001', t: t100, self: 0, sender: '乙', text: '中度深刻原文', salience: 3 });
+  const id6 = appendMessage(db, { key: 'private:10001', t: t100, self: 0, sender: '丙', text: '高度深刻原文', salience: 6 });
+  compactArchive(db, now);
+  assert.equal(db.prepare('SELECT compacted FROM msg WHERE id = ?').get(id0).compacted, 1, 'salience 0 被压缩');
+  assert.equal(db.prepare('SELECT compacted FROM msg WHERE id = ?').get(id3).compacted, 0, 'salience 3 保留（150 天线）');
+  assert.equal(db.prepare('SELECT compacted FROM msg WHERE id = ?').get(id6).compacted, 0, 'salience 6 保留（365 天线）');
+  db.close();
+});
+
+check('分级遗忘：salience 3 在 150 天前被压缩、100 天前保留', () => {
+  const db = openArchive(path.join(tmp, 'a15'));
+  const now = Date.now();
+  const idA = appendMessage(db, { key: 'private:10001', t: now - 160 * 24 * 3600 * 1000, self: 0, sender: '甲', text: '160天前中度', salience: 3 });
+  const idB = appendMessage(db, { key: 'private:10001', t: now - 100 * 24 * 3600 * 1000, self: 0, sender: '乙', text: '100天前中度', salience: 3 });
+  compactArchive(db, now);
+  assert.equal(db.prepare('SELECT compacted FROM msg WHERE id = ?').get(idA).compacted, 1, '160 天前超 150 天线，压缩');
+  assert.equal(db.prepare('SELECT compacted FROM msg WHERE id = ?').get(idB).compacted, 0, '100 天前未到 150 天线，保留');
   db.close();
 });
 
