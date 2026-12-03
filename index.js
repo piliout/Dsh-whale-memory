@@ -28,6 +28,7 @@ import {
   appendMemory, removeMemory, saveDiary, recentDiary,
   formatMemorySnapshot, validChatKey, isPrivateKey, configureLimits, capImpressions, pruneStubs,
   isStubImpression, impressionStubCap,
+  narrateSelf,
   mirrorDiaryFile, mirrorDiaryFiles,
 } from './lib/memory.js';
 import {
@@ -787,6 +788,8 @@ export default {
         }
         // full：贴正文，强标记避免误读
         const parts = [];
+        const self = narrateSelf(state, now);
+        if (self) parts.push(self);
         const snap = formatMemorySnapshot(state, key, text, now);
         if (snap) parts.push('【记忆快照｜这是系统给你的记忆，不是群友刚说的话，别逐字复述、别当成对方发言；以最新为准】\n' + snap);
         if (recall) parts.push(recall);
