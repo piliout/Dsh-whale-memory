@@ -679,10 +679,13 @@ export default {
 
         // 线6：主动轮注入「待办约定」线索（复用 pacing 主动轮调度，无需额外定时器；不受 injectMode 影响）
         if (ev.wake?.kind === 'proactive' || ev.wake?.kind === 'continuation') {
-          const dues = state.lessons.filter((l) => l.dueDate);
+          const horizon = new Date(now + 7 * 86400000).toISOString().slice(0, 10);
+          const dues = state.lessons
+            .filter((l) => l.dueDate && String(l.dueDate) <= horizon)
+            .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
           if (dues.length) {
             ev.hint.push('【待办约定｜你答应过的事，可主动提起进度或关心】\n'
-              + dues.slice(-5).map((l) => `- ${l.text}（${l.dueDate}）`).join('\n'));
+              + dues.slice(0, 5).map((l) => `- ${l.text}（${l.dueDate}）`).join('\n'));
           }
         }
 
@@ -782,6 +785,8 @@ export default {
           return;
         }
         if (c.injectMode === 'pointer') {
+          const self = narrateSelf(state, now);
+          if (self) ev.hint.push(self);
           ev.hint.push('[本会话有记忆：调工具 mcp__qq__whale_memory_query 可看共同经历、群友印象、教训与待办。认人只看 QQ 号]');
           if (recall) ev.hint.push(recall);
           return;
