@@ -19,7 +19,12 @@ console.log('=== whale-memory 自测 ===');
 
 check('createState 结构完整', () => {
   const s = createState();
-  assert.ok(s.topics && s.thoughts && s.impressions && s.lessons && s.diary);
+  assert.ok(s.topics && s.thoughts && s.impressions && s.lessons && s.diary && s.consolidated);
+});
+
+check('normalizeState 保留 consolidated 判重标记（防重复蒸馏）', () => {
+  const s = normalizeState({ consolidated: { '2026-12-04': { written: 2, at: 1 } } });
+  assert.equal(s.consolidated['2026-12-04'].written, 2, '跨加载不丢 consolidated 键');
 });
 
 check('normalizeState 容错脏数据', () => {

@@ -379,17 +379,20 @@ export default {
       async function once(date) {
         if (!on() || cfgOf().consolidateEnabled !== true) return { ok: false, error: '未开启' };
         if (!db || typeof bot.dsh?.runIsolatedTask !== 'function') return { ok: false, error: '归档库或 runIsolatedTask 不可用' };
+        // 今天已蒸馏过（成功或空结果）就不再重复跑：inflight 只能防「并发」防不了「跑完再跑」。
+        // 定时器每 60s 检查 hhmm>=diaryTime，模型若 1 分钟内返回会在 23:55~23:59 重复触发。对照日记 state.diary[date] 判重。
+        if (state.consolidated?.[date]) return { ok: true, skipped: true, reason: '今天已蒸馏' };
 
         // ① 规则预筛（零 token）：当天群聊消息 → 信息价值打分 → top 候选
         const aliases = String(cfgOf().selfAliases || '').split(/[,，\s]+/).filter(Boolean);
         const [a, b] = diaryDayRange(date, diaryGen.tzOf());
         if (!Number.isFinite(a) || !Number.isFinite(b)) return { ok: false, error: '日期范围无效' };
         const rows = db.prepare(
-          'SELECT id, t, self, sender, text, salience, uid FROM msg WHERE key LIKE ? AND t >= ? AND t < ? ORDER BY t',
+          'SELECT id, t, self, sender, text, salience, uid FROM msg WHERE key LIKE ? AND self = 0 AND t >= ? AND t < ? ORDER BY t',
         ).all('group:%', a, b);
         const scored = rows
           .map((r) => ({ ...r, value: scoreMessageValue({ text: r.text, salience: r.salience }, { aliases }) }))
-          .filter((r) => r.value >= 4);
+          .filter((r) => r.value >= 3);
         const candidates = scored.sort((x, y) => y.value - x.value || y.t - x.t).slice(0, 15);
         if (candidates.length < 3) return { ok: false, skipped: true, reason: `候选不足 ${candidates.length}` };
 
@@ -402,14 +405,24 @@ export default {
         const fresh = dedupeFacts(facts, state);
         let written = 0;
         for (const f of fresh) {
-          if (!f.uid || !/^\d{4,12}$/.test(f.uid)) continue;
-          const r = appendMemory(state, { category: 'impression', chatKey: 'group:0', content: f.fact, extra: { uid: f.uid } }, Date.now());
+          // evidence 可能被模型写成「证据id:123」而非纯数字，先正则抽数字再反查候选消息。
+          // uid/name 都靠这次反查补全：parseDistillResult 不返回 name，历史消息 uid 也可能是 NULL。
+          const evId = String(f.evidence || '').match(/\d+/)?.[0] || '';
+          const cand = candidates.find((c) => evId && String(c.id) === evId);
+          let uid = String(f.uid || '').trim();
+          if (!/^\d{4,12}$/.test(uid)) uid = String(cand?.uid || '').trim();
+          if (!/^\d{4,12}$/.test(uid)) continue; // 历史消息 uid 为 NULL，无法归档印象，跳过（新消息随时间自然补全）
+          const name = String(cand?.sender || '').trim();
+          const r = appendMemory(state, { category: 'impression', chatKey: 'group:0', content: f.fact, extra: { uid, name } }, Date.now());
           if (r.ok) {
             written += 1;
-            try { linkRelates(db, f.fact, `qq:${f.uid}`); } catch { /* ignore */ }
+            try { linkRelates(db, f.fact, `qq:${uid}`); } catch { /* ignore */ }
           }
         }
-        if (written) persist();
+        // 无论写入多少条（含 0），都记「今天已蒸馏」标记：空结果也是结论，避免下一分钟重复触发
+        state.consolidated = state.consolidated || {};
+        state.consolidated[date] = { candidates: candidates.length, facts: facts.length, written, at: Date.now() };
+        persist();
         log.info(`[鲸鱼记忆] 群聊蒸馏 ${date}：候选 ${candidates.length}，提炼 ${facts.length}，写入 ${written}`);
         return { ok: true, date, candidates: candidates.length, facts: facts.length, written };
       }

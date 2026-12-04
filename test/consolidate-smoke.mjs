@@ -39,8 +39,8 @@ check('scoreMessageValue：salience 辅助 +2（高唤起，非主筛）', () =>
   assert.equal(scoreMessageValue({ text: '随便说了句什么话', salience: 3 }), 2);
 });
 
-check('scoreMessageValue：问句 +1', () => {
-  assert.equal(scoreMessageValue({ text: '你们周末去哪玩了？' }), 1);
+check('scoreMessageValue：问句不再加分（闲聊问句 0 分）', () => {
+  assert.equal(scoreMessageValue({ text: '你们周末去哪玩了？' }), 0);
 });
 
 check('scoreMessageValue：综合打分（相关性3 + 约定3 + 密度2）', () => {
