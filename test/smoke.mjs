@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   createState, normalizeState, appendMemory, removeMemory,
   saveDiary, recentDiary, formatMemorySnapshot, capImpressions, validChatKey,
+  mergeImpressionSource,
   configureLimits, currentLimits, saveState, loadState, stateFile,
   isStubImpression, impressionScore, pruneStubs,
 } from '../lib/memory.js';
@@ -107,6 +108,50 @@ check('私聊注入群近况', () => {
   appendMemory(s, { category: 'topic', chatKey: 'group:888888', content: '群里在聊梗' }, Date.now());
   const snap = formatMemorySnapshot(s, 'private:10001', '', Date.now());
   assert.ok(snap.includes('群里的近况'));
+});
+
+check('阶段A：私聊来源的教训不进群', () => {
+  const s = createState();
+  appendMemory(s, { category: 'lesson', chatKey: 'group:10001', content: '群里立的规矩' });
+  appendMemory(s, { category: 'lesson', chatKey: 'private:20002', content: '私下说的秘密' });
+  // 群聊快照：只含群聊教训，不含私聊教训
+  const gsnap = formatMemorySnapshot(s, 'group:10001', '', Date.now());
+  assert.ok(gsnap.includes('群里立的规矩'), '群聊教训保留');
+  assert.ok(!gsnap.includes('私下说的秘密'), '私聊教训不进群');
+  // 私聊快照：全量（含私聊 + 群聊，跨群通用）
+  const psnap = formatMemorySnapshot(s, 'private:20002', '', Date.now());
+  assert.ok(psnap.includes('私下说的秘密'), '私聊快照含私聊教训');
+  assert.ok(psnap.includes('群里立的规矩'), '私聊快照含群聊教训（跨群通用）');
+});
+
+check('mergeImpressionSource 状态机', () => {
+  assert.equal(mergeImpressionSource(undefined, 'group'), 'group');
+  assert.equal(mergeImpressionSource('unknown', 'private'), 'private');
+  assert.equal(mergeImpressionSource('private', 'group'), 'both');
+  assert.equal(mergeImpressionSource('group', 'private'), 'both');
+  assert.equal(mergeImpressionSource('both', 'group'), 'both');
+  assert.equal(mergeImpressionSource('group', 'group'), 'group');
+});
+
+check('阶段C：印象 source 写入 + 交叉升级 both', () => {
+  const s = createState();
+  appendMemory(s, { category: 'impression', chatKey: 'private:10001', content: '甲', extra: { uid: '111111', name: '甲' } }, 1000);
+  assert.equal(s.impressions['qq:111111'].source, 'private', '私聊认识 → private');
+  appendMemory(s, { category: 'impression', chatKey: 'group:10001', content: '乙', extra: { uid: '111111', name: '甲' } }, 2000);
+  assert.equal(s.impressions['qq:111111'].source, 'both', '群里再出现 → both');
+  appendMemory(s, { category: 'impression', chatKey: 'group:10001', content: '丙', extra: { uid: '222222', name: '乙' } }, 3000);
+  assert.equal(s.impressions['qq:222222'].source, 'group', '群里认识 → group');
+});
+
+check('阶段C：快照只标跨场景来源', () => {
+  const s = createState();
+  appendMemory(s, { category: 'impression', chatKey: 'private:10001', content: '私下认识', extra: { uid: '111111', name: '私友' } });
+  appendMemory(s, { category: 'impression', chatKey: 'group:10001', content: '群里认识', extra: { uid: '222222', name: '群友' } });
+  const gsnap = formatMemorySnapshot(s, 'group:10001', '', Date.now());
+  assert.ok(gsnap.includes('私友') && gsnap.includes('·私聊认识'), '群聊快照标私聊来源');
+  assert.ok(!gsnap.includes('·群里认识'), '群聊快照不标同场景（群里）');
+  const psnap = formatMemorySnapshot(s, 'private:10001', '', Date.now());
+  assert.ok(psnap.includes('·群里认识'), '私聊快照标群里来源');
 });
 
 check('capImpressions 淘汰只见过一面且7天未出现', () => {

@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import plugin from '../index.js';
-import { openArchive, compactArchive } from '../lib/archive.js';
+import { openArchive, compactArchive, appendMessage } from '../lib/archive.js';
 
 let pass = 0, fail = 0;
 function check(name, fn) {
@@ -30,7 +30,7 @@ function makeBot() {
     contractVersion: 1,
     cfg: { enabled: true, dir, injectMode: 'full', recallEnabled: true, archiveDays: 90 },
     log: { info() {}, warn(...a) { console.log('    [warn]', ...a); }, error() {}, debug() {} },
-    core: { dataDir: dir },
+    core: { dataDir: dir, adminQq: 999999 },
     on(stage, fn) { if (!stages.has(stage)) stages.set(stage, []); stages.get(stage).push(fn); },
     onAfterSend() { return () => {}; },
     onOutbound() { return () => {}; },
@@ -135,6 +135,23 @@ check('第5轮：compactArchive 只清 pinned=0（标星消息原文保留）', 
   assert.ok(pinned.text.length > 0, '标星消息原文应保留');
   assert.equal(pinned.compacted, 0);
   console.log('      标星消息原文保留:', pinned.text.slice(0, 20), '...');
+});
+
+// ── 第 6 轮：阶段D 群聊里主人提私聊 → 只回主人的话 ──
+check('第6轮：群聊里主人提私聊只回主人的话（阶段D）', () => {
+  const db = openArchive(dir);
+  appendMessage(db, { key: 'private:999999', t: Date.now() - 60000, self: 0, sender: '主人', text: '私聊里我跟你说了下周去爬山' });
+  appendMessage(db, { key: 'private:999999', t: Date.now() - 30000, self: 1, sender: '我', text: '爬山的事我记得了会准时去' });
+  db.close();
+  const ev = mkEv({ text: '我上次私聊跟你说的爬山的事', time: Date.now(), sender: { qq: 999999, name: '主人', card: null, isMaster: true } });
+  bot._push('passive-tap', ev);
+  bot._push('before-turn', ev);
+  const joined = ev.hint.join('\n');
+  assert.ok(joined.includes('私聊里我跟你说了下周去爬山'), '应返回主人的私聊原话');
+  assert.ok(joined.includes('【私聊】'), '应标【私聊】出处');
+  assert.ok(joined.includes('会准时去'), '阶段 B 口径：鲸宝自己的私聊回复也可以作为参考');
+  assert.ok(joined.includes('只用于理解'), '应加「只用于理解」提示');
+  console.log('      私聊跨查：只回主人的话 ✓');
 });
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);

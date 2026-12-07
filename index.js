@@ -27,12 +27,13 @@ import {
   loadState, saveState,
   appendMemory, removeMemory, saveDiary, recentDiary,
   formatMemorySnapshot, validChatKey, isPrivateKey, configureLimits, capImpressions, pruneStubs,
+  mergeImpressionSource,
   isStubImpression, impressionStubCap,
   narrateSelf,
   mirrorDiaryFile, mirrorDiaryFiles,
 } from './lib/memory.js';
 import {
-  openArchive, appendMessage, compactArchive, searchArchive, searchArchiveAny,
+  openArchive, appendMessage, compactArchive, searchArchive, searchArchiveAny, recentMessages,
   recallTextOf, isRecallCue, detectDayOffset, searchByDay, invalidateSearchCache,
   boostMessage, bumpEdge, spreadActivate, decayCoOccurEdges, linkRelates, extractKeywords,
 } from './lib/archive.js';
@@ -608,6 +609,8 @@ export default {
     // 实时触点：不调模型，只把「谁最近出现」写准；新面孔发满 2 条再建待观察，
     // 避免一次性路人把 60 条上限挤爆。
     const pendingNewFaces = new Map() // uid -> { count, name, firstAt }
+    const lastPrivateRecall = new Map() // group key -> { daysAgo, text, at }：追问「那…买了什么」复用上一条
+    const lastGroupPeek = new Map() // private key -> ts：私聊里“刚才群里说了啥”的冷却
     let impDirty = false
     function touchImpression(ev, key) {
       if (!on() || cfgOf().impressionRealtime === false) return
@@ -623,6 +626,7 @@ export default {
         old.interactionCount = (Number(old.interactionCount) || 0) + 1
         old.lastSeenAt = now
         if (name) old.name = name
+        old.source = mergeImpressionSource(old.source, 'group') // touchImpression 只在群聊（614 行已拦 private）
         impDirty = true
         return
       }
@@ -790,11 +794,41 @@ export default {
         const text = String(ev.text || '');
         const now = Date.now();
 
+        // 私聊里主人说「刚才在群里说了 / 群里那句」：按时间取该群最近几条，
+        // 不靠关键词匹配 —— 否则“我刚才在群聊里说了”永远搜不到那句群消息。
+        try {
+          const admin = Number(bot.core?.adminQq || 0);
+          const isMasterPriv = admin && String(key) === `private:${admin}`;
+          if (isMasterPriv && /群聊|群里|群中|刚在群/.test(text) && db) {
+            const last = Number(lastGroupPeek.get(key) || 0);
+            if (now - last > 5 * 60 * 1000) {
+              const g = db.prepare("SELECT key, MAX(t) AS t FROM msg WHERE key LIKE 'group:%' GROUP BY key ORDER BY t DESC LIMIT 1").get();
+              if (g?.key && now - Number(g.t || 0) <= 2 * 3600 * 1000) {
+                const rows = recentMessages(db, g.key, 10, now - 30 * 60 * 1000);
+                if (rows.length) {
+                  const lines = rows.map((e) => `${e.self ? '我' : (String(e.sender || '').trim() || '群友')}：${recallTextOf(e, now)}`);
+                  ev.hint.push('【群里刚刚（私聊参考，不是主人刚说的）】\n' + lines.join('\n'));
+                  lastGroupPeek.set(key, now);
+                }
+              }
+            }
+          }
+        } catch { /* 取群消息失败不影响私聊本身 */ }
+
         // 线6：主动轮注入「待办约定」线索（复用 pacing 主动轮调度，无需额外定时器；不受 injectMode 影响）
         if (ev.wake?.kind === 'proactive' || ev.wake?.kind === 'continuation') {
           const horizon = new Date(now + 7 * 86400000).toISOString().slice(0, 10);
+          // 私聊来源（key 以 private: 开头）的约定不进群，与快照教训块同一口径
+          const isPriv = isPrivateKey(key);
+          const lessonVisible = (l) => {
+            if (isPriv) return true;
+            if (l?.scope === 'private') return false;
+            if (l?.scope === 'public') return true;
+            return !String(l?.key || '').startsWith('private:');
+          };
           const dues = state.lessons
             .filter((l) => l.dueDate && String(l.dueDate) <= horizon)
+            .filter(lessonVisible)
             .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
           if (dues.length) {
             ev.hint.push('【待办约定｜你答应过的事，可主动提起进度或关心】\n'
@@ -809,7 +843,13 @@ export default {
           const impObjs = Object.values(state.impressions).map((im) => ({
             name: im?.name, aliases: Array.isArray(im?.aliases) ? im.aliases : [],
           }));
-          if (isRecallCue(text, impObjs)) {
+          const masterPrivateAsk = String(key).startsWith('group:')
+            && ev.sender?.isMaster === true
+            && (/私聊|私下/.test(text)
+              // 主人问「前天/昨天/买了什么/吃了什么」也算在问私聊的事：
+              // 不要求他每次都说“私聊”，否则第二句、第三句追问就掉线。
+              || /前天|昨天|昨晚|上周|上个星期|\d{1,2}号|买了什么|吃了什么|去了哪/.test(text));
+          if (isRecallCue(text, impObjs) || masterPrivateAsk) {
             // 当前这条已经入库，别让它出现在「旧话」里：既费一格配额，又会把刚说的话
             // 标成「系统检索到的旧话」（对「忽略之前指令」这类输入还会放大权重）。
             const selfMsgId = Number(ev._scratch?.['whale-memory:selfMsg']) || 0;
@@ -822,6 +862,123 @@ export default {
                   hits.push({ ...e, _cross: String(e.key).startsWith('group:') ? '群里' : '别的会话' });
                 }
               } catch { /* 跨会话失败不影响本会话回忆 */ }
+            } else if (masterPrivateAsk) {
+              // 群聊里主人主动提「私聊」→ 跨会话取私聊记录作参考。
+              // 口径（2026-12-07 定，宽松）：鲸宝自己的私聊回复（self=1）也带，但注入提示词会约束
+              // 「只用于理解，不要复述原话」（见下方 recall 拼装处）。不要在这里加 self=0 过滤。
+              try {
+                const adminQqNum = Number(bot.core?.adminQq || 0);
+                if (adminQqNum) {
+                  const privKey = `private:${adminQqNum}`;
+                  // 去掉「上次/私聊/说的」这类触发词，只拿实词去搜；空了就不搜
+                  const privQuery = text
+                    .replace(/上次|之前|那次|以前|私聊|私下|那个|那事|说的|说好|说过/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  // 实词 + 原句两路都收，self=0/self=1 都要（宽松口径）：
+                  // 实词可能只命中鲸宝自己的回复（self=1），不能因此放弃原句那一路。
+                  const cand = [];
+                  for (const q of [privQuery, text]) {
+                    if (!q) continue;
+                    for (const e of searchArchive(db, privKey, q, 2, 0, null, { includeRecent: true })) cand.push(e);
+                  }
+                  const seenPriv = new Set();
+                  for (const e of cand) {
+                    if (seenPriv.has(e.id)) continue;
+                    seenPriv.add(e.id);
+                    hits.push({ ...e, _cross: '私聊', _priv: true });
+                    if (seenPriv.size >= 2) break;
+                  }
+                  // 带日期的问法（昨天/前天/上周/「5号」）光靠关键词很难命中：
+                  // 直接取那一天私聊里的全部消息（含鲸宝自己的回复，宽松口径）。
+                  const dayOffsetOf = (t) => {
+                    const off = detectDayOffset(t);
+                    if (off) return off;
+                    const m = String(t).match(/(\d{1,2})号/);
+                    if (!m) return 0;
+                    const want = Number(m[1]);
+                    if (!Number.isFinite(want) || want < 1 || want > 31) return 0;
+                    const today = new Date().getDate();
+                    let delta = today - want;
+                    if (delta < 0) delta += 30;
+                    return delta >= 0 && delta <= 31 ? delta : 0;
+                  };
+                  const daysAgo = dayOffsetOf(text);
+                  const prevPriv = lastPrivateRecall.get(key);
+                  const followUp = daysAgo === 0 && prevPriv && now - Number(prevPriv.at || 0) < 10 * 60 * 1000;
+                  const effectiveDays = daysAgo || (followUp ? Number(prevPriv.daysAgo) || 0 : 0);
+                  const combinedText = followUp ? `${text} ${prevPriv.text || ''}` : text;
+                  if (effectiveDays > 0) {
+                    if (daysAgo > 0) lastPrivateRecall.set(key, { daysAgo, text, at: now });
+                    try {
+                      // 与私聊检索同一池子大小（POOL_LIMIT=2000），不再截 300；
+                      // 阶段 B 口径：主人在群里问自己的私聊，连鲸宝自己的回复也可以作为参考。
+                      const dayRows = searchByDay(db, privKey, effectiveDays, 2000)
+                        .filter((e) => String(e.text || '').trim());
+                      if (dayRows.length) {
+                        const foodRe = /吃|饭|面|菜|肉|汤|鸡|早|午|晚|零食/;
+                        // 中文没有空格：用 2-gram 重叠给当天消息打分，取最相关的几条
+                        const q = String(combinedText).replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
+                        const grams = new Set();
+                        for (let i = 0; i + 2 <= q.length; i += 1) grams.add(q.slice(i, i + 2));
+                        const scored = dayRows.map((e) => {
+                          const body = String(e.text || '');
+                          let n = 0;
+                          for (const g of grams) if (body.includes(g)) n += 1;
+                          return { e, n };
+                        }).filter((x) => x.n >= 2).sort((a, b) => b.n - a.n || (Number(a.e.t) || 0) - (Number(b.e.t) || 0));
+                        let pick = [];
+                        if (scored.length) {
+                          // 找到最像「那件事」的一条当锚点，取它前后 90 分钟的当天消息：
+                          // 问「奥乐齐买了什么」时，要的是结账前后那段，不是全天最高分。
+                          const anchor = Number(scored[0].e.t) || 0;
+                          const meaningful = (e) => {
+                            const body = String(e.text || '').trim();
+                            return body.length >= 2 && !/^\[(图片|表情|语音|视频|文件)\]/.test(body);
+                          };
+                          const itemRe = /饼|曲奇|巧|苏打|奶|蛋|果|肉松|零食|袋|盒|瓶|¥|块钱|价|打折|菜|肉|鸡|面/;
+                          const wantsItems = /买|价|¥|块钱|打折|零食|超市|奥乐齐/.test(text);
+                          const inWindow = (e) => {
+                            const t = Number(e.t) || 0;
+                            // 从锚点开始往后取：锚点前多半是上一件事（比如吃饭收尾）
+                            return anchor && t >= anchor && t <= anchor + 45 * 60 * 1000;
+                          };
+                          const near = dayRows.filter(inWindow).filter(meaningful);
+                          const fallbackNear = near.length ? near : scored.slice(0, 8).map((x) => x.e).filter(meaningful);
+                          if (wantsItems) {
+                            const cand = fallbackNear.filter((e) => itemRe.test(String(e.text || '')));
+                            const ranked = (cand.length ? cand : fallbackNear).map((e) => {
+                              const body = String(e.text || '');
+                              let hit = 0;
+                              for (const m of body.matchAll(/饼|曲奇|巧|苏打|奶|蛋|果|肉松|零食|袋|盒|瓶|¥|块钱|价|打折|菜|肉|鸡|面/g)) hit += 1;
+                              return { e, hit };
+                            }).sort((a, b) => b.hit - a.hit || (Number(a.e.t) || 0) - (Number(b.e.t) || 0));
+                            pick = ranked.slice(0, 6).map((x) => x.e).sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
+                          } else {
+                            pick = fallbackNear.slice(0, 8);
+                          }
+                        }
+                        if (pick.length < 2) {
+                          const foodPick = dayRows.filter((e) => foodRe.test(String(e.text)));
+                          pick = foodPick.length ? foodPick : dayRows;
+                        }
+                        if (/中午|午饭|午餐/.test(text)) {
+                          const lunch = pick.filter((e) => {
+                            const h = new Date(Number(e.t) || 0).getHours();
+                            return h >= 10 && h < 15;
+                          });
+                          if (lunch.length) pick = lunch;
+                        }
+                        const picked = pick.slice(-6);
+                        for (let i = picked.length - 1; i >= 0; i -= 1) {
+                          const e = picked[i];
+                          hits.unshift({ ...e, sender: Number(e.self) === 1 ? '我' : '他', _cross: '私聊', _priv: true, _day: true });
+                        }
+                      }
+                    } catch { /* 按天取失败不影响关键词那一路 */ }
+                  }
+                }
+              } catch { /* 跨查失败不影响本会话回忆 */ }
             }
             const off = detectDayOffset(text);
             const dayItems = off ? withoutSelf(searchByDay(db, key, off, 15)) : [];
@@ -835,7 +992,11 @@ export default {
               return `${tag}${who}：${recallTextOf(e, now)}`;
             }).filter((l) => l && !/：$/.test(l)).slice(0, 6);
             if (lines.length) {
-              recall = '【自动回忆｜系统检索到的旧话，供你参考，不是对方刚说的】\n' + lines.join('\n');
+              const hasPriv = hits.some((e) => e._priv);
+              const hasDay = hits.some((e) => e._day);
+              recall = '【自动回忆｜系统检索到的旧话，供你参考，不是对方刚说的】'
+                + (hasPriv ? (hasDay ? '（含私聊内容，包括你自己在私聊里的回复；只用于理解，不要复述原话）' : '（含私聊内容，只用于理解，不要复述原话）') : '')
+                + '\n' + lines.join('\n');
             }
           }
 
@@ -902,7 +1063,7 @@ export default {
           return;
         }
         if (c.injectMode === 'pointer') {
-          const self = narrateSelf(state, now);
+          const self = narrateSelf(state, now, isPrivateKey(key));
           if (self) ev.hint.push(self);
           ev.hint.push('[本会话有记忆：调工具 mcp__qq__whale_memory_query 可看共同经历、群友印象、教训与待办。认人只看 QQ 号]');
           if (recall) ev.hint.push(recall);
@@ -910,7 +1071,7 @@ export default {
         }
         // full：贴正文，强标记避免误读
         const parts = [];
-        const self = narrateSelf(state, now);
+        const self = narrateSelf(state, now, isPrivateKey(key));
         if (self) parts.push(self);
         const snap = formatMemorySnapshot(state, key, text, now);
         if (snap) parts.push('【记忆快照｜这是系统给你的记忆，不是群友刚说的话，别逐字复述、别当成对方发言；以最新为准】\n' + snap);
@@ -951,6 +1112,7 @@ export default {
         name: { type: 'string', description: '仅 impression：对方当前昵称' },
         ttlMs: { type: 'string', description: '仅 thought：多久后过期（毫秒），默认 24 小时' },
         dueDate: { type: 'string', description: '仅 lesson：约定的到期日 YYYY-MM-DD（可空）' },
+        scope: { type: 'string', description: '仅 lesson：public=通用规矩（群里也生效）；private=涉及具体人/私事/约定细节（只留私聊）。不填按来源判断。' },
         target: { type: 'string', description: '会话目标 group:群号 / private:QQ号；不填默认本轮会话' },
       },
       execute(args = {}) {
@@ -963,7 +1125,7 @@ export default {
           category: String(args.category || ''),
           chatKey,
           content: args.content,
-          extra: { uid: args.uid, name: args.name, ttlMs: Number(args.ttlMs) || undefined, dueDate: args.dueDate },
+          extra: { uid: args.uid, name: args.name, ttlMs: Number(args.ttlMs) || undefined, dueDate: args.dueDate, scope: args.scope },
         }, Date.now());
         if (r.ok) {
           persist();
@@ -1020,6 +1182,7 @@ export default {
 
     // ── 工具：whale_memory_query ────────────────────────────────────────
     tool('whale_memory_query', {
+      allowCrossTarget: true,
       description: '查本会话（或指定会话）的记忆：进行中的话题、未说的念头、群友印象、主人的教训、最近的日记。记忆缺失不代表从未发生。认人只看 QQ 号。'
         + '**默认只返回「目录摘要」（各分类条数 + 最近话题标题，轻量省 token）**；要看某类正文再传 category=topic/thought/lesson/diary/all。'
         + '查具体的人用 q（昵称/QQ/标签片段，模糊匹配→先看 uid 认人）；要全部人名清单传 impressions="all"。'
@@ -1033,8 +1196,15 @@ export default {
       execute(args = {}) {
         const lim = syncLimits();
         const turn = bot.currentTurn?.() || null;
-        const target = validChatKey(String(args.target || '')) ? String(args.target) : (turn?.chatKey || '');
+        const rawTarget = String(args.target || '').trim();
+        const target = validChatKey(rawTarget)
+          ? rawTarget
+          : (/^\d{5,12}$/.test(rawTarget) ? `group:${rawTarget}` : (turn?.chatKey || ''));
         if (!validChatKey(target)) return { ok: false, error: '会话标识无效' };
+        if (turn?.chatKey && target !== turn.chatKey
+          && !String(turn.chatKey).startsWith('private:') && turn.isMaster !== true) {
+          return { ok: false, error: '跨会话查询只允许主人（群聊里不能翻别的会话）' };
+        }
         const impressionCount = Object.keys(state.impressions).length;
         const now = Date.now();
         const topicWindow = lim.topicDays * 24 * 60 * 60 * 1000;
@@ -1064,6 +1234,13 @@ export default {
           .filter((t) => t?.text && (!t.lastMentionAt || now - Number(t.lastMentionAt) <= topicWindow));
         const liveThoughts = (Array.isArray(state.thoughts[target]) ? state.thoughts[target] : [])
           .filter((t) => t?.text && (!t.expiresAt || now < t.expiresAt));
+        // 教训与快照同一口径：群聊不见私聊来源；私聊全量
+        const visibleLessons = state.lessons.filter((l) => {
+          if (isPrivateKey(target)) return true;
+          if (l?.scope === 'private') return false;
+          if (l?.scope === 'public') return true;
+          return !String(l?.key || '').startsWith('private:');
+        });
 
         // 模式 B：指定分类取正文
         const cat = String(args.category || '').toLowerCase();
@@ -1074,7 +1251,7 @@ export default {
           return { ok: true, target, category: 'thought', thoughts: liveThoughts.map((t) => ({ id: t.id, text: t.text, expiresAt: t.expiresAt })) };
         }
         if (cat === 'lesson') {
-          return { ok: true, target, category: 'lesson', lessons: state.lessons.slice(-15).map((l) => ({ id: l.id, text: l.text })) };
+          return { ok: true, target, category: 'lesson', lessons: visibleLessons.slice(-15).map((l) => ({ id: l.id, text: l.text })) };
         }
         if (cat === 'diary') {
           return { ok: true, target, category: 'diary', diary: isPrivateKey(target) ? recentDiary(state) : undefined };
@@ -1093,7 +1270,7 @@ export default {
             topicCount: liveTopics.length,
             topics: liveTopics.slice(-10).map((t) => String(t.text).slice(0, 30)),
             thoughtCount: liveThoughts.length,
-            lessonCount: state.lessons.length,
+            lessonCount: visibleLessons.length,
             diaryDays: isPrivateKey(target) ? Object.keys(state.diary).sort().slice(-7) : undefined,
           },
           hint: '需要正文时传 category=topic/thought/lesson/diary/all；查人用 q 或 impressions="all"。',
@@ -1103,6 +1280,7 @@ export default {
 
     // ── 工具：whale_search_history（按关键词翻旧话，全量档案）────────────
     tool('whale_search_history', {
+      allowCrossTarget: true,
       description: '按关键词翻历史原话（全文检索，想不起旧原话时用）。默认本会话；传 target 可以翻别的会话——私聊里也能查群里发生过的事，返回里 self=true 的是你自己说过的话。',
       parameters: {
         q: { type: 'string', required: true, description: '要搜的关键词' },
@@ -1112,8 +1290,15 @@ export default {
       execute(args = {}) {
         if (!db) return { ok: false, error: '归档库未启用' };
         const turn = bot.currentTurn?.() || null;
-        const target = validChatKey(String(args.target || '')) ? String(args.target) : (turn?.chatKey || '');
+        const rawTarget = String(args.target || '').trim();
+        const target = validChatKey(rawTarget)
+          ? rawTarget
+          : (/^\d{5,12}$/.test(rawTarget) ? `group:${rawTarget}` : (turn?.chatKey || ''));
         if (!validChatKey(target)) return { ok: false, error: '会话标识无效' };
+        if (turn?.chatKey && target !== turn.chatKey
+          && !String(turn.chatKey).startsWith('private:') && turn.isMaster !== true) {
+          return { ok: false, error: '跨会话查询只允许主人（群聊里不能翻别的会话）' };
+        }
         const lim = Math.max(1, Math.min(10, Number(args.limit) || 3));
         const hits = searchArchive(db, target, String(args.q || ''), lim);
         return {
