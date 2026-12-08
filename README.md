@@ -289,18 +289,19 @@ node build-graph.mjs "<数据目录>/whale-memory.json" "<数据目录>/memory-g
 ## 测试
 
 ```bash
-node test/smoke.mjs                # 记忆核心（23 项）
-node test/archive-smoke.mjs        # 归档检索 + 分级遗忘 + 状态依赖回忆 + relates 边（26 项）
-node test/consolidate-smoke.mjs    # 蒸馏纯逻辑：信息价值打分 / 事件分段 / prompt / 解析 / 去重（16 项）
+npm test                           # 跑全部 9 个文件（等价于 node test/run.mjs）
+node test/smoke.mjs                # 记忆核心（27 项）
+node test/archive-smoke.mjs        # 归档检索 + 分级遗忘 + 按天取 + relates 边（27 项）
+node test/consolidate-smoke.mjs    # 蒸馏纯逻辑：信息价值打分 / 事件分段 / prompt / 解析 / 去重（17 项）
 node test/diary-gen-smoke.mjs      # 自动日记纯逻辑：时区日界 / 取样 / 补写记账（15 项）
 node test/diary-mirror-smoke.mjs   # 日记落 md（10 项）
 node test/due-date.test.mjs        # 教训到期日（5 项）
 node test/host-contract-smoke.mjs  # 接线层：假宿主按契约 v1 跑（18 项）
-node test/narrate-self.test.mjs    # 自我叙事（5 项）
-node test/e2e-group-flow.mjs       # 群聊全流程模拟：关系边生长 / 标星 / 两跳联想（6 项）
+node test/narrate-self.test.mjs    # 自我叙事（6 项）
+node test/e2e-group-flow.mjs       # 群聊全流程模拟：关系边生长 / 标星 / 两跳联想（7 项）
 ```
 
-合计 **124 项**。时区用例覆盖 `Asia/Shanghai`、`UTC`、`America/New_York` 的 23h/25h 夏令时日。
+合计 **132 项**（`npm test` 在 CI 里跑 Node 22 / 24 双版本）。时区用例覆盖 `Asia/Shanghai`、`UTC`、`America/New_York` 的 23h/25h 夏令时日。
 
 ## 文件
 
@@ -317,7 +318,7 @@ whale-memory/
 ├── build-graph.mjs             # 生成可视化记忆网络 HTML（3D 神经元）
 ├── examples/sample-data.json   # 脱敏示例数据（生成 README 说明图用）
 ├── docs/                       # README 说明图（脱敏）+ 真机验证指南
-├── test/                       # 9 个测试文件，合计 124 项
+├── test/                       # 9 个测试文件，合计 132 项
 ├── package.json / README.md / LICENSE / .gitignore
 ```
 
@@ -331,7 +332,7 @@ whale-memory/
 - **海马体·巩固蒸馏**：新增 `lib/consolidate.js`（信息价值打分 / 事件分段 / 蒸馏 prompt / 容错解析 / 去重 5 个纯函数）；三层漏斗取料——规则预筛（零 token，广告链接/纯表情/问句噪声过滤，阈值 ≥3 取 ≤15 候选）→ 模型精炼（限 3 条、强制证据、可空）→ 写回去重 + `linkRelates` 连边；`state.consolidated[date]` 判重防重复触发。
 - **皮层·语义网络**：`relates` 边落地（`linkRelates`，`spreadActivate` 种子纳入特征词）；印象完全重复去重；分级遗忘（salience 3~5 保留 150 天、≥6 保留 365 天）+ 深刻记忆 30~90 天保留 60 字。
 - **DSH 审查修复**：① 蒸馏重复触发（判重 + `memory.js` consolidated 白名单）；② mood 静默期空槽（由 mood 插件 `passive-tap` 刷新共享槽解决，属 mood 侧改动）；③ 候选排除 `self=0`、evidence 正则抽数字、写回补 `extra.name`。
-- 测试从 87 项扩到 **124 项**（新增 consolidate 16 + due-date 5 + narrate-self 5 + 其余增量）。
+- 测试从 87 项扩到 **132 项**（新增 consolidate 16 + due-date 5 + narrate-self 5 + 其余增量）。
 
 ### v0.4.0（2026-11-30）
 
