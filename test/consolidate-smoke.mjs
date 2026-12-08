@@ -105,5 +105,16 @@ check('dedupeFacts：与已有印象重复的丢弃', () => {
   assert.equal(r[0].fact, '周末要加班');
 });
 
+check('dedupeFacts：语义相反的短句不再误判重复（字符集口径的老 bug）', () => {
+  const state = { impressions: { 'qq:10001': { traits: ['老五爱吃辣'] } }, lessons: [] };
+  const r = dedupeFacts([
+    { uid: '10001', fact: '老五怕辣', evidence: '1' },
+    { uid: '10001', fact: '她喜欢猫', evidence: '2' },
+  ], { impressions: { 'qq:10001': { traits: ['她喜欢狗'] } }, lessons: [] });
+  assert.equal(r.length, 2, '「老五怕辣」「她喜欢猫」都不该被判成重复');
+  // 完全一致仍要判重
+  assert.equal(dedupeFacts([{ uid: '10001', fact: '老五爱吃辣', evidence: '3' }], state).length, 0);
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

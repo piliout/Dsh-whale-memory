@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   openArchive, appendMessage, compactArchive, searchArchive,
-  recallTextOf, isRecallCue, detectDayOffset, extractKeywords,
+  recallTextOf, isRecallCue, detectDayOffset, extractKeywords, searchByDay, dayOffsetOf,
   boostMessage, bumpEdge, spreadActivate, linkRelates,
 } from '../lib/archive.js';
 
@@ -129,6 +129,37 @@ check('detectDayOffset 时间词', () => {
 check('extractKeywords 提取中文 2-gram', () => {
   const kw = extractKeywords('狼山支云塔江边日落', 3);
   assert.ok(kw.length >= 2);
+});
+
+check('dayOffsetOf：跨月精确 + 按 diaryTz 取「今天」', () => {
+  const now = Date.UTC(2026, 2, 1, 16, 0, 0); // 2026-03-02 00:00（Asia/Shanghai）
+  const tz = 'Asia/Shanghai';
+  assert.equal(dayOffsetOf('昨天那事', { now, timeZone: tz }), 1);
+  assert.equal(dayOffsetOf('28号那天', { now, timeZone: tz }), 2, '3/2 问 28 号 = 2 天前（原来 +30 会算成 4）');
+  assert.equal(dayOffsetOf('1号', { now, timeZone: tz }), 1);
+  assert.equal(dayOffsetOf('30号', { now, timeZone: tz }), 0, '2 月没有 30 号 → 不按日期检索');
+  assert.equal(dayOffsetOf('今天吃啥', { now, timeZone: tz }), 0);
+});
+
+check('searchByDay：按 diaryTz 切天、取最近 N 条、升序返回、带 salience', () => {
+  const db = openArchive(path.join(tmp, 'a-day'));
+  // 2026-03-02 00:00（Asia/Shanghai）= 2026-03-01T16:00Z
+  const dayStart = Date.UTC(2026, 2, 1, 16, 0, 0);
+  for (let i = 0; i < 20; i++) {
+    appendMessage(db, {
+      key: 'private:10001', t: dayStart + i * 60000, self: 0, sender: '他',
+      text: `当天第${i}条`, salience: i === 18 ? 7 : 0,
+    });
+  }
+  appendMessage(db, { key: 'private:10001', t: dayStart - 60000, self: 0, sender: '他', text: '前一天深夜的话' });
+  const now = dayStart + 36 * 3600 * 1000; // 2026-03-03 12:00（Asia/Shanghai）
+  const rows = searchByDay(db, 'private:10001', 1, 5, 'Asia/Shanghai', now);
+  assert.deepEqual(rows.map((r) => r.text), ['当天第15条', '当天第16条', '当天第17条', '当天第18条', '当天第19条'],
+    'DESC 取最近 5 条后再升序返回（原 ASC 会拿凌晨最早的 5 条）');
+  assert.equal(rows.find((r) => r.text === '当天第18条').salience, 7, '必须带 salience，否则深刻记忆档失效');
+  assert.ok('mood_tier' in rows[0], '必须带 mood_tier');
+  assert.ok(!rows.some((r) => r.text === '前一天深夜的话'), '不串到前一天');
+  db.close();
 });
 
 check('常见 2 字词不再条条都中（短查询要有区分度）', () => {

@@ -1,10 +1,11 @@
 // migrate.mjs —— 把 qq-bridge 的 socialV2 记忆迁移到 whale-memory 的 whale-memory.json。
 //
 // 用法：
-//   node migrate.mjs <qq-bridge-state目录> <输出whale-memory.json路径>
+//   node migrate.mjs <qq-bridge-state目录> <输出whale-memory.json路径> [日记目录，可选]
 //   默认数据目录（不配 dir 时）：<DSH_HOME>/dsh-onebot-qq/whale-memory/
 //   node migrate.mjs "D:/AI-deepseek/qq-bridge/state" "C:/Users/<你>/.dsh/dsh-onebot-qq/whale-memory/whale-memory.json"
 //   若在控制台把「数据目录」配成别的路径，把第二参数指到那个目录下的 whale-memory.json。
+//   日记目录缺省时按 config.json 的 socialV2.diary.dir → <state>/diary 顺序回退。
 //
 // 迁移映射：
 //   social-v2.json 里每个会话的 activeTopics  -> topics[chatKey]
@@ -29,7 +30,9 @@ function readJson(file) {
 }
 
 function main() {
-  const [srcDir, outFile] = process.argv.slice(2);
+  // 2026-12-08 修：原来只解构 2 个参数、却拿 process.argv[3] 当「日记目录」——
+  // 而 argv[3] 恒等于 outFile，目标 json 已存在（覆盖重跑）时日记必被静默跳过。
+  const [srcDir, outFile, customDiaryDir] = process.argv.slice(2);
   if (!srcDir || !outFile) {
     console.error('用法：node migrate.mjs <qq-bridge/state目录> <输出json路径>');
     process.exit(1);
@@ -110,7 +113,7 @@ function main() {
   if (cfg?.socialV2?.diary?.dir && fs.existsSync(String(cfg.socialV2.diary.dir))) {
     diaryDir = String(cfg.socialV2.diary.dir);
   }
-  if (process.argv[3] && fs.existsSync(process.argv[3])) diaryDir = process.argv[3];
+  if (customDiaryDir && fs.existsSync(customDiaryDir)) diaryDir = customDiaryDir;
   let diaryCount = 0;
   const walkDiary = (dir) => {
     let entries; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
