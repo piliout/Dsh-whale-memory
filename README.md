@@ -1,5 +1,7 @@
 # whale-memory · 鲸宝记忆系统
 
+> **升级提示（v0.6 已进入维护期）**：新一代单库架构 **[`piliout/Dsh-whale-ltm`](https://github.com/piliout/Dsh-whale-ltm)（LTM v2）** 已上线，用单一 SQLite `memory.db` 取代「JSON + SQLite 双存储」，补齐 L0–L3 隐私分级、成员私聊信托隔离、确定性锚点、逐字证据链、每晚私聊提炼/周复盘与主动由头接口，并支持 `/memory-migrate` 从本版（v0.6）只读无损迁移。新部署建议直接使用 `Dsh-whale-ltm`。
+
 **给 `dsh-onebot-qq` 用的记忆子插件。**
 
 把「聊过什么、谁是谁、答应过什么、该忘什么」四件事做成一套可运行的系统：结构化记忆落一个 JSON，全部消息落 SQLite（FTS5 全文检索），再用「情绪门控 → 巩固蒸馏 → 语义网络」把嘈杂群聊沉淀成长期事实。
